@@ -149,6 +149,8 @@ pub use app::{
 #[cfg(any(test, feature = "test-support"))]
 pub use app::{HeadlessAppContext, TestApp, TestAppContext, TestAppWindow, VisualTestContext};
 pub use asset_cache::{Asset, AssetLogger, Resource, hash};
+#[cfg(feature = "image")]
+pub use assets::{image_format_carried, left_out_image_formats};
 pub use assets::{
     AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
     ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, ImageDecodeLimits,
@@ -161,7 +163,8 @@ pub use clock::set_clock;
 pub use clock::clock_now;
 pub use color::{
     Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
-    linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
+    linear_color_stop, linear_gradient, linear_gradient_stops, opaque_grey, pattern_slash,
+    radial_gradient_stops, red, rgb, rgba,
     solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 pub use easing::{

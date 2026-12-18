@@ -11,6 +11,37 @@ use std::io::Cursor;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+static LEFT_OUT_IMAGE_FORMATS: parking_lot::Mutex<Vec<image::ImageFormat>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Returns `Ok(())` when this build decodes `format`, otherwise records the format once and
+/// returns an error naming the format and `gpui`'s `image-extra-formats` feature.
+#[doc(hidden)]
+pub fn image_format_carried(format: image::ImageFormat) -> Result<()> {
+    if format.reading_enabled() {
+        return Ok(());
+    }
+    let mut left_out = LEFT_OUT_IMAGE_FORMATS.lock();
+    if !left_out.contains(&format) {
+        left_out.push(format);
+        log::warn!(
+            "a {format:?} picture, which this build leaves out: gpui's `image-extra-formats` feature decodes it"
+        );
+    }
+    anyhow::bail!(
+        "a {format:?} picture, which this build leaves out: gpui's `image-extra-formats` feature decodes it"
+    )
+}
+
+/// Returns the names of image formats requested for decoding that this build left out, in order.
+pub fn left_out_image_formats() -> Vec<String> {
+    LEFT_OUT_IMAGE_FORMATS
+        .lock()
+        .iter()
+        .map(|f| format!("{f:?}"))
+        .collect()
+}
+
 impl BgraImage {
     /// Converts an owned RGBA image to BGRA in place.
     pub fn from_rgba(buffer: RgbaImage) -> Result<Self> {
@@ -18,6 +49,18 @@ impl BgraImage {
         let mut pixels = buffer.into_raw_bgra();
         pixels.truncate(width as usize * height as usize * 4);
         Self::from_bgra(width, height, pixels)
+    }
+
+    /// Converts an owned BGRA image to RGBA in place.
+    pub fn into_rgba_image(self) -> Result<RgbaImage> {
+        let width = u32::try_from(self.size.width.0)?;
+        let height = u32::try_from(self.size.height.0)?;
+        let mut pixels = self.pixels;
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("invalid RGBA buffer for {width}x{height}"))
     }
 }
 

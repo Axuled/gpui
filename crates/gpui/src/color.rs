@@ -903,6 +903,33 @@ pub fn linear_gradient(
     }
 }
 
+/// Creates a linear gradient background from an arbitrary sequence of stops.
+/// Stage 2 stores the first and last stops in `Background`'s 2-stop layout;
+/// Stage 3 adds the cross-renderer multi-stop gradient table across D3D11, Metal, and WGPU.
+pub fn linear_gradient_stops(
+    angle: f32,
+    stops: impl IntoIterator<Item = LinearColorStop>,
+) -> Background {
+    let stops: Vec<LinearColorStop> = stops.into_iter().collect();
+    let (from, to) = match stops.as_slice() {
+        [] => (LinearColorStop::default(), LinearColorStop::default()),
+        [one] => (*one, LinearColorStop { percentage: 1.0, ..*one }),
+        [first, .., last] => (*first, *last),
+    };
+    linear_gradient(angle, from, to)
+}
+
+/// Creates a radial gradient background from an arbitrary sequence of stops.
+/// Stage 2 falls back to a 2-stop gradient keeping `Background`'s `#[repr(C)]` layout
+/// identical across renderers; Stage 3 adds cross-renderer radial gradients.
+pub fn radial_gradient_stops(
+    _center: crate::Point<f32>,
+    _radii: crate::Size<f32>,
+    stops: impl IntoIterator<Item = LinearColorStop>,
+) -> Background {
+    linear_gradient_stops(180.0, stops)
+}
+
 /// A color stop in a linear gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
@@ -979,6 +1006,27 @@ impl Background {
             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
+        }
+    }
+}
+
+/// Grove: what the UI lab reads from a painted background.
+#[cfg(feature = "lab")]
+impl Background {
+    /// The background's kind: `solid`, `linear`, or `pattern`.
+    pub fn lab_kind(&self) -> &'static str {
+        match self.tag {
+            BackgroundTag::Solid => "solid",
+            BackgroundTag::LinearGradient => "linear",
+            BackgroundTag::PatternSlash | BackgroundTag::Checkerboard => "pattern",
+        }
+    }
+
+    /// Its colour when solid; a gradient's stops otherwise.
+    pub fn lab_colors(&self) -> Vec<Hsla> {
+        match self.tag {
+            BackgroundTag::Solid => vec![self.solid],
+            _ => self.colors.iter().map(|stop| stop.color).collect(),
         }
     }
 }

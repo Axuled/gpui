@@ -20,6 +20,8 @@ mod image_loader;
 mod image_source;
 
 pub use image::Image;
+#[cfg(feature = "image")]
+pub use image_adapter::{image_format_carried, left_out_image_formats};
 pub use image_cache::{
     AnyImageCache, ImageCache, ImageCacheItem, ImageCacheProvider, RetainAllImageCache,
     RetainAllImageCacheProvider, retain_all,

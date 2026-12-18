@@ -685,6 +685,11 @@ impl TestAppContext {
         test_window(&self.app, window)
     }
 
+    /// Simulates a change in the platform's reduced-motion accessibility preference.
+    pub fn simulate_reduce_motion(&mut self, reduced: bool) {
+        self.update(|cx| cx.set_reduce_motion(reduced));
+    }
+
     /// Grove: runs the window-control hit test at `at` in `window` (Patch 81b).
     pub fn window_control_area_at(
         &mut self,
@@ -1097,6 +1102,11 @@ impl VisualTestContext {
         self.test_window(self.window)
             .simulate_input(event.to_platform_input());
         self.background_executor.run_until_parked();
+    }
+
+    /// Simulates a change in the platform's reduced-motion accessibility preference.
+    pub fn simulate_reduce_motion(&mut self, reduced: bool) {
+        self.cx.simulate_reduce_motion(reduced);
     }
 
     /// Simulates the user blurring the window.

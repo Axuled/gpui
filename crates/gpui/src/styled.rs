@@ -888,9 +888,69 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Aligns grid items to the start of their cell along the inline axis.
+    fn justify_items_start(mut self) -> Self {
+        self.style().justify_items = Some(AlignItems::Start);
+        self
+    }
+
+    /// Aligns grid items to the center of their cell along the inline axis.
+    fn justify_items_center(mut self) -> Self {
+        self.style().justify_items = Some(AlignItems::Center);
+        self
+    }
+
+    /// Aligns grid items to the end of their cell along the inline axis.
+    fn justify_items_end(mut self) -> Self {
+        self.style().justify_items = Some(AlignItems::End);
+        self
+    }
+
+    /// Stretches grid items across their cell along the inline axis.
+    fn justify_items_stretch(mut self) -> Self {
+        self.style().justify_items = Some(AlignItems::Stretch);
+        self
+    }
+
     /// Sets CSS `justify-self` for a grid item.
     fn justify_self(mut self, align: JustifySelf) -> Self {
         self.style().justify_self = Some(align);
+        self
+    }
+
+    /// Aligns this grid item to the start of its cell along the inline axis.
+    fn justify_self_start(mut self) -> Self {
+        self.style().justify_self = Some(AlignItems::Start);
+        self
+    }
+
+    /// Aligns this grid item to the center of its cell along the inline axis.
+    fn justify_self_center(mut self) -> Self {
+        self.style().justify_self = Some(AlignItems::Center);
+        self
+    }
+
+    /// Aligns this grid item to the end of its cell along the inline axis.
+    fn justify_self_end(mut self) -> Self {
+        self.style().justify_self = Some(AlignItems::End);
+        self
+    }
+
+    /// Stretches this grid item across its cell along the inline axis.
+    fn justify_self_stretch(mut self) -> Self {
+        self.style().justify_self = Some(AlignItems::Stretch);
+        self
+    }
+
+    /// Sets explicit start and end column placement for a grid item.
+    fn grid_col(mut self, start: GridPlacement, end: GridPlacement) -> Self {
+        self.style().grid_location_mut().column = start..end;
+        self
+    }
+
+    /// Sets explicit start and end row placement for a grid item.
+    fn grid_row(mut self, start: GridPlacement, end: GridPlacement) -> Self {
+        self.style().grid_location_mut().row = start..end;
         self
     }
 

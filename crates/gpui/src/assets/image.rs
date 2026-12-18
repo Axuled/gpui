@@ -61,14 +61,18 @@ impl Image {
         if self.format == ImageFormat::SVG {
             return Ok(svg_renderer.render_single_frame(&self.bytes, 1.0)?);
         }
-        decoder
-            .decode(
-                &self.bytes,
-                Some(&self.format),
-                crate::ImageDecodeLimits::default(),
-            )?
-            .map(Arc::new)
-            .ok_or_else(|| anyhow::anyhow!("unsupported image format: {:?}", self.format))
+        if let Some(decoded) = decoder.decode(
+            &self.bytes,
+            Some(&self.format),
+            crate::ImageDecodeLimits::default(),
+        )? {
+            return Ok(Arc::new(decoded));
+        }
+        #[cfg(feature = "image")]
+        if let Some(format) = image::ImageFormat::from_mime_type(self.format.mime_type()) {
+            crate::image_format_carried(format)?;
+        }
+        Err(anyhow::anyhow!("unsupported image format: {:?}", self.format))
     }
 
     /// Get the format of the clipboard image

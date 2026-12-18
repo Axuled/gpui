@@ -181,6 +181,7 @@ pub(crate) struct FrameRecords {
     tab_stops: SparseMap<SmallVec<[(u32, TabStopOperation); 2]>>,
     painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
+    overlay_key_nodes: SparseMap<SmallVec<[(u32, DispatchNodeId); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -215,6 +216,7 @@ impl Default for FrameRecords {
             tab_stops: SparseMap::with_hasher(FxBuildHasher),
             painted_images: SparseMap::with_hasher(FxBuildHasher),
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
+            overlay_key_nodes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
@@ -500,6 +502,9 @@ impl FrameRecords {
         if !self.window_control_hitboxes.is_empty() {
             self.window_control_hitboxes.remove(id);
         }
+        if !self.overlay_key_nodes.is_empty() {
+            self.overlay_key_nodes.remove(id);
+        }
         if !self.outer_groups.is_empty() {
             self.outer_groups.remove(id);
         }
@@ -757,6 +762,14 @@ impl FrameRecords {
         let after = self.records[self.current].paint_children.len() as u32;
         Self::sparse_entry(&mut self.window_control_hitboxes, self.current)
             .push((after, (area, hitbox)));
+    }
+
+    pub(crate) fn push_overlay_key_node(&mut self, node_id: DispatchNodeId) {
+        let after = self.records[self.current].paint_children.len() as u32;
+        let entries = Self::sparse_entry(&mut self.overlay_key_nodes, self.current);
+        if !entries.iter().any(|(_, id)| *id == node_id) {
+            entries.push((after, node_id));
+        }
     }
 
     #[inline]
@@ -1226,6 +1239,22 @@ impl FrameRecords {
                 |r| &r.paint_children,
                 &self.window_control_hitboxes,
                 &mut |_, &entry| out.push(entry),
+            );
+        }
+    }
+
+    pub(crate) fn collect_overlay_key_nodes(&self, out: &mut Vec<DispatchNodeId>) {
+        out.clear();
+        if !self.overlay_key_nodes.is_empty() {
+            self.walk_sparse_fwd(
+                self.root,
+                |r| &r.paint_children,
+                &self.overlay_key_nodes,
+                &mut |_, &node_id| {
+                    if !out.contains(&node_id) {
+                        out.push(node_id);
+                    }
+                },
             );
         }
     }

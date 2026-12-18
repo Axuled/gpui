@@ -921,6 +921,7 @@ pub(crate) struct Frame {
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
+    overlay_key_nodes: Vec<DispatchNodeId>,
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
     painted_images: Vec<ImageTileKey>,
@@ -1081,6 +1082,7 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             window_control_hitboxes: Vec::new(),
+            overlay_key_nodes: Vec::new(),
             deferred_draws: SlotMap::with_key(),
             active_deferred_draws: Vec::new(),
             painted_images: Vec::new(),
@@ -2703,6 +2705,11 @@ impl Window {
         );
     }
 
+    /// Marks `view_id` dirty for the current frame so cached view replay re-renders it.
+    pub fn dirty_view(&mut self, view_id: EntityId) {
+        self.dirty_views.insert(view_id);
+    }
+
     pub(crate) fn refresh_visibility(&mut self, cx: &mut App) {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
@@ -4253,6 +4260,9 @@ impl Window {
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
+        self.rendered_frame
+            .records
+            .collect_overlay_key_nodes(&mut self.rendered_frame.overlay_key_nodes);
         #[cfg(any(test, feature = "test-support"))]
         self.rendered_frame
             .records
@@ -6936,6 +6946,30 @@ impl Window {
         ));
     }
 
+    /// Grove: register a key event listener for an overlay scope (such as a float's `Dismiss`).
+    /// When focus is outside this node, it runs in reverse paint order before keybindings and
+    /// normal Capture/Bubble dispatch so non-focused overlays still intercept Escape cleanly.
+    pub fn on_overlay_key_event<Event: KeyEvent>(
+        &mut self,
+        listener: impl Fn(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        if let Some(node_id) =
+            self.rendered_frame
+                .dispatch_tree
+                .on_overlay_key_event(Rc::new(
+                    move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
+                        if let Some(event) = event.downcast_ref::<Event>() {
+                            listener(event, phase, window, cx)
+                        }
+                    },
+                ))
+        {
+            self.rendered_frame.records.push_overlay_key_node(node_id);
+        }
+    }
+
     /// Register a modifiers changed event listener on the window for the next frame.
     ///
     /// This is a fairly low-level method, so prefer using event handlers on elements unless you have
@@ -7535,6 +7569,14 @@ impl Window {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
+        if event.is::<KeyDownEvent>() || event.is::<crate::KeyUpEvent>() {
+            cx.propagate();
+            self.dispatch_overlay_key_events(event, &dispatch_path, cx);
+            if !cx.is_propagating() {
+                return;
+            }
+        }
+
         let mut keystroke: Option<Keystroke> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
@@ -7792,6 +7834,40 @@ impl Window {
                 })
                 .ok();
         });
+    }
+
+    fn dispatch_overlay_key_events(
+        &mut self,
+        event: &dyn Any,
+        dispatch_path: &[DispatchNodeId],
+        cx: &mut App,
+    ) {
+        let overlay_nodes: SmallVec<[DispatchNodeId; 4]> = self
+            .rendered_frame
+            .overlay_key_nodes
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        for node_id in overlay_nodes {
+            if dispatch_path.contains(&node_id) {
+                break;
+            }
+            let listeners = self
+                .rendered_frame
+                .dispatch_tree
+                .node(node_id)
+                .key_listeners
+                .clone();
+            for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
+                for listener in &listeners {
+                    listener(event, phase, self, cx);
+                    if !cx.is_propagating() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     fn dispatch_key_down_up_event(
@@ -8972,6 +9048,9 @@ impl Window {
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
+        self.rendered_frame
+            .records
+            .collect_overlay_key_nodes(&mut self.rendered_frame.overlay_key_nodes);
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);

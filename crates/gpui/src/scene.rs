@@ -1349,6 +1349,14 @@ impl PaintedPath {
         self.tiles.tiles().len()
     }
 
+    pub fn bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
+    }
+
+    pub fn color(&self) -> Background {
+        self.paint.color
+    }
+
     pub fn append_to(
         &self,
         paints: &mut Vec<PathPaint>,

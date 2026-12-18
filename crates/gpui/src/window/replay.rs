@@ -2,7 +2,7 @@ use crate::text_system::LineLayoutIndex;
 use crate::window::frame_records::FrameRecordId;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
-    TextStyle, Window,
+    TextRenderingMode, TextStyle, Window,
 };
 use gpui_util::collections::FxHashSet;
 use std::ops::Range;
@@ -24,6 +24,8 @@ struct ViewCacheKey {
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
+    text_rendering_mode: TextRenderingMode,
+    text_stroke_firmness_bits: u32,
 }
 
 impl Window {
@@ -51,6 +53,8 @@ impl Window {
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
+                    text_rendering_mode: cx.text_rendering_mode(),
+                    text_stroke_firmness_bits: cx.text_stroke_firmness().to_bits(),
                 };
 
                 if let Some(recording) = slot.as_ref()
@@ -60,6 +64,7 @@ impl Window {
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && !window.is_a11y_active()
+                    && !window.recording_lab()
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);

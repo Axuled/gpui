@@ -1476,6 +1476,7 @@ pub struct InteractiveText {
     click_listener:
         Option<Box<dyn Fn(&[Range<usize>], InteractiveTextClickEvent, &mut Window, &mut App)>>,
     secondary_click_listener: Option<Box<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App)>>,
+    secondary_ranges: Vec<Range<usize>>,
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
     tooltip_id: Option<TooltipId>,
@@ -1507,6 +1508,7 @@ impl InteractiveText {
             text,
             click_listener: None,
             secondary_click_listener: None,
+            secondary_ranges: Vec::new(),
             hover_listener: None,
             tooltip_builder: None,
             tooltip_id: None,
@@ -1533,12 +1535,14 @@ impl InteractiveText {
         self
     }
 
-    /// Grove: called when the user right-clicks on one of the clickable ranges set by
-    /// [`Self::on_click`], passing the range index and click position (Patch 71).
+    /// Grove: called when the user right-clicks on one of `ranges`, passing the range index
+    /// and click position (Patch 71).
     pub fn on_secondary_click(
         mut self,
+        ranges: Vec<Range<usize>>,
         listener: impl Fn(usize, Point<Pixels>, &mut Window, &mut App) + 'static,
     ) -> Self {
+        self.secondary_ranges = ranges;
         self.secondary_click_listener = Some(Box::new(listener));
         self
     }
@@ -1651,7 +1655,7 @@ impl Element for InteractiveText {
             |interactive_state, window| {
                 let interactive_state = interactive_state.get_or_insert_default();
                 if let Some(secondary_listener) = self.secondary_click_listener.take() {
-                    let ranges = tip_ranges.clone();
+                    let ranges: Rc<Vec<Range<usize>>> = Rc::new(mem::take(&mut self.secondary_ranges));
                     let hitbox_down = hitbox.clone();
                     let layout_down = text_layout.clone();
                     let down_ix = interactive_state.secondary_down_index.clone();

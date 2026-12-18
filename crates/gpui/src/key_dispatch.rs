@@ -489,6 +489,12 @@ impl DispatchTree {
         self.active_node().key_listeners.push(listener);
     }
 
+    pub(crate) fn on_overlay_key_event(&mut self, listener: KeyListener) -> Option<DispatchNodeId> {
+        let node_id = self.active_node_id()?;
+        self.active_node().key_listeners.push(listener);
+        Some(node_id)
+    }
+
     pub(crate) fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
         self.active_node()
             .modifiers_changed_listeners
