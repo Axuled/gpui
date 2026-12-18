@@ -2193,6 +2193,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "writes to the real Windows Credential Manager"]
     fn test_read_credential_with_username() {
         assert_eq!(
             round_trip_credential(Some("alice"), b"secret"),
@@ -2201,6 +2202,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "writes to the real Windows Credential Manager"]
     fn test_read_credential_without_username() {
         assert_eq!(
             round_trip_credential(None, b"secret"),
