@@ -308,14 +308,20 @@ impl Window {
                     image_id: image.id,
                     frame_index,
                 };
+                let mut uploaded = false;
                 let tile = self
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
-                        let bytes = image
-                            .as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index");
-                        Ok(Some((image.size(frame_index), Cow::Borrowed(bytes))))
+                        let Some(bytes) = image.upload_bytes(frame_index) else {
+                            image.mark_lost();
+                            return Ok(None);
+                        };
+                        uploaded = true;
+                        Ok(Some((image.size(frame_index), bytes)))
                     })?;
+                if uploaded && frame_index + 1 >= image.frame_count() {
+                    image.uploaded();
+                }
                 let Some(tile) = tile else {
                     return Ok(None);
                 };

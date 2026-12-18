@@ -1677,6 +1677,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // endregion: Wayland
 
+    /// Schedules a frame after `delay` if supported by the platform (returns false otherwise).
+    fn schedule_frame_after(&self, _delay: std::time::Duration) -> bool {
+        false
+    }
+
+    /// Registers a drop-token released once the platform window and renderer finish teardown.
+    fn on_destroyed(&self, _done: Box<dyn std::any::Any>) {}
+
     // region: Testing
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]

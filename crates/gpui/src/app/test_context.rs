@@ -685,6 +685,19 @@ impl TestAppContext {
         test_window(&self.app, window)
     }
 
+    /// Grove: runs the window-control hit test at `at` in `window` (Patch 81b).
+    pub fn window_control_area_at(
+        &mut self,
+        window: AnyWindowHandle,
+        at: Point<Pixels>,
+    ) -> Option<crate::WindowControlArea> {
+        self.update_window(window, |_, window, _| {
+            window.window_control_area_at(at)
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Returns a stream of notifications whenever the Entity is updated.
     pub fn notifications<T: 'static>(
         &mut self,

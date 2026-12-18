@@ -37,6 +37,7 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+mod clock;
 mod atlas;
 mod color;
 mod easing;
@@ -153,6 +154,9 @@ pub use assets::{
     RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
 };
 pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
+#[cfg(feature = "lab")]
+pub use clock::set_clock;
+pub use clock::clock_now;
 pub use color::{
     Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
     linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,

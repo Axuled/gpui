@@ -432,6 +432,29 @@ impl Path {
         self.even_odd
     }
 
+    /// Grove: apply a uniform scale and logical-pixel translation to the path curves
+    /// for `Window::with_element_transform` (Patch 18).
+    pub(crate) fn transformed(&self, scale: f32, offset: Point<Pixels>) -> Self {
+        let ox = offset.x.0;
+        let oy = offset.y.0;
+        let curves: Vec<PathCurve> = self
+            .curves
+            .iter()
+            .map(|c| PathCurve {
+                p0: point(c.p0.x * scale + ox, c.p0.y * scale + oy),
+                p1: point(c.p1.x * scale + ox, c.p1.y * scale + oy),
+                a: point(c.a.x * scale, c.a.y * scale),
+                b: point(c.b.x * scale, c.b.y * scale),
+                sign: c.sign,
+                pad: c.pad,
+            })
+            .collect();
+        Self {
+            curves: curves.into(),
+            even_odd: self.even_odd,
+        }
+    }
+
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {

@@ -7,6 +7,9 @@ use std::{
     rc::Rc,
 };
 
+/// Grove: initial chunk size for GPUI element and event arenas (Patch 48).
+pub(crate) const ARENA_CHUNK: usize = 64 * 1024;
+
 struct ArenaElement {
     value: *mut u8,
     drop: unsafe fn(*mut u8),
@@ -107,7 +110,11 @@ impl Arena {
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.chunks.len() * self.chunk_size.get()
+        // Grove: chunks may exceed `chunk_size` for oversized allocations (Patch 48).
+        self.chunks
+            .iter()
+            .map(|c| unsafe { c.end.offset_from_unsigned(c.start) })
+            .sum()
     }
 
     /// Include worst-case padding because chunks are allocated with byte alignment.
@@ -199,24 +206,35 @@ impl Arena {
     #[inline(never)]
     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
         self.current_chunk_index += 1;
+        // Grove: oversized values receive a dedicated chunk rather than panicking,
+        // allowing small 64 KB default chunks (Patch 48).
+        let required = NonZeroUsize::new(
+            self.chunk_size
+                .get()
+                .max(layout.size().saturating_add(layout.align())),
+        )
+        .unwrap();
         if self.current_chunk_index >= self.chunks.len() {
-            self.chunks.push(Chunk::new(self.chunk_size));
-            assert_eq!(self.current_chunk_index, self.chunks.len() - 1);
+            let chunk_size = if layout.size() <= self.chunk_size.get() {
+                self.chunk_size
+            } else {
+                required
+            };
+            self.chunks.push(Chunk::new(chunk_size));
             log::trace!(
                 "increased element arena capacity to {}kb",
                 self.capacity() / 1024,
             );
         }
-        let current_chunk = &mut self.chunks[self.current_chunk_index];
-        if let Some(pointer) = current_chunk.allocate(layout) {
-            pointer.as_ptr()
-        } else {
-            panic!(
-                "Arena chunk_size of {} is too small to allocate {} bytes",
-                self.chunk_size,
-                layout.size()
-            );
+        if let Some(pointer) = self.chunks[self.current_chunk_index].allocate(layout) {
+            return pointer.as_ptr();
         }
+        self.chunks
+            .insert(self.current_chunk_index, Chunk::new(required));
+        self.chunks[self.current_chunk_index]
+            .allocate(layout)
+            .expect("a chunk sized for the value holds it")
+            .as_ptr()
     }
 }
 

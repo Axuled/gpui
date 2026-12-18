@@ -21,13 +21,19 @@ links = "gpui"
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11", "image"]
+default = ["font-kit", "wayland", "x11", "image", "image-extra-formats"]
+# Lean core image decoding (PNG, JPEG, WebP, GIF, ICO, BMP) without TIFF/EXR/DDS/HDR/PNM/QOI/TGA.
 image = [
-    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
-    "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
-    "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
-    "image/webp", "resvg/raster-images",
+    "dep:image", "image/bmp", "image/gif", "image/ico", "image/jpeg",
+    "image/png", "image/rayon", "image/webp", "resvg/raster-images",
 ]
+# Rare raster formats (DDS, EXR, Farbfeld, HDR, PNM, QOI, TGA, TIFF).
+image-extra-formats = [
+    "image", "image/dds", "image/exr", "image/ff", "image/hdr",
+    "image/pnm", "image/qoi", "image/tga", "image/tiff",
+]
+# Grove UI lab recorder and deterministic clock hooks.
+lab = ["headless-renderer"]
 test-support = [
     "headless-renderer",
     "bench_metrics?/test-support",

@@ -141,6 +141,7 @@ pub(crate) struct FrameRecordsCheckpoint {
     element_states: usize,
     prepaint_children: usize,
     tooltip_requests: usize,
+    tooltip_suppressors: u32,
     deferred_draws: usize,
     native_view_hitboxes: usize,
     allocated_in_tx: usize,
@@ -172,6 +173,8 @@ pub(crate) struct FrameRecords {
     // Items that must interleave with children store `after_child` = parent's child count
     // at insertion time.
     tooltip_requests: SparseMap<SmallVec<[(u32, TooltipRequest); 1]>>,
+    tooltip_suppressors: SparseMap<u32>,
+    moving_marks: SparseMap<u32>,
     deferred_draws: SparseMap<SmallVec<[(u32, DeferredDrawId); 1]>>,
     input_handlers: SparseMap<SmallVec<[(u32, CheckoutSlot<PlatformInputHandler>); 1]>>,
     cursor_styles: SparseMap<SmallVec<[(u32, CursorStyleRequest); 1]>>,
@@ -204,6 +207,8 @@ impl Default for FrameRecords {
             sweep_stack: Vec::new(),
             taken_input_handler: None,
             tooltip_requests: SparseMap::with_hasher(FxBuildHasher),
+            tooltip_suppressors: SparseMap::with_hasher(FxBuildHasher),
+            moving_marks: SparseMap::with_hasher(FxBuildHasher),
             deferred_draws: SparseMap::with_hasher(FxBuildHasher),
             input_handlers: SparseMap::with_hasher(FxBuildHasher),
             cursor_styles: SparseMap::with_hasher(FxBuildHasher),
@@ -498,6 +503,9 @@ impl FrameRecords {
         if !self.outer_groups.is_empty() {
             self.outer_groups.remove(id);
         }
+        if !self.moving_marks.is_empty() {
+            self.moving_marks.remove(id);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if !self.debug_bounds.is_empty() {
             self.debug_bounds.remove(id);
@@ -567,6 +575,9 @@ impl FrameRecords {
         }
         if !self.tooltip_requests.is_empty() {
             self.tooltip_requests.remove(id);
+        }
+        if !self.tooltip_suppressors.is_empty() {
+            self.tooltip_suppressors.remove(id);
         }
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(id);
@@ -827,6 +838,42 @@ impl FrameRecords {
             .push(PaintOperation::AnimatedSprite(sprite, animation));
     }
 
+    pub(crate) fn push_tooltip_suppressor(&mut self) {
+        let count = Self::sparse_entry(&mut self.tooltip_suppressors, self.current);
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn has_tooltip_suppressors(&self, mid_frame: bool) -> bool {
+        if self.tooltip_suppressors.is_empty() {
+            return false;
+        }
+        if !mid_frame {
+            return true;
+        }
+        let mut stack = SmallVec::<[FrameRecordId; 16]>::new();
+        stack.push(self.root);
+        while let Some(id) = stack.pop() {
+            if self.tooltip_suppressors.get(id).is_some_and(|&c| c > 0) {
+                return true;
+            }
+            if let Some(record) = self.records.get(id) {
+                for child in &record.prepaint_children {
+                    stack.push(child.record);
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn push_moving_mark(&mut self) {
+        let count = Self::sparse_entry(&mut self.moving_marks, self.current);
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn moving_marks_count(&self) -> usize {
+        self.moving_marks.values().map(|&c| c as usize).sum()
+    }
+
     // --- Transaction checkpoint & rollback ---
 
     pub(crate) fn checkpoint(&mut self) -> FrameRecordsCheckpoint {
@@ -840,6 +887,7 @@ impl FrameRecords {
             element_states: record.element_states.len(),
             prepaint_children: record.prepaint_children.len(),
             tooltip_requests: self.tooltip_requests.get(record_id).map_or(0, |v| v.len()),
+            tooltip_suppressors: self.tooltip_suppressors.get(record_id).copied().unwrap_or(0),
             deferred_draws: self.deferred_draws.get(record_id).map_or(0, |v| v.len()),
             native_view_hitboxes: self
                 .native_view_hitboxes
@@ -887,6 +935,11 @@ impl FrameRecords {
             if tooltips.is_empty() {
                 self.tooltip_requests.remove(record_id);
             }
+        }
+        if checkpoint.tooltip_suppressors == 0 {
+            self.tooltip_suppressors.remove(record_id);
+        } else if let Some(count) = self.tooltip_suppressors.get_mut(record_id) {
+            *count = checkpoint.tooltip_suppressors;
         }
         if let Some(draws) = self.deferred_draws.get_mut(record_id) {
             freed

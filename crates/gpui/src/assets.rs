@@ -206,6 +206,11 @@ impl ImageFrame {
     }
 }
 
+enum PixelStore {
+    Retained(SmallVec<[ImageFrame; 1]>),
+    Releasable(parking_lot::Mutex<Option<SmallVec<[ImageFrame; 1]>>>),
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
@@ -215,7 +220,10 @@ pub struct RenderImage {
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
-    data: SmallVec<[ImageFrame; 1]>,
+    sizes: SmallVec<[Size<DevicePixels>; 1]>,
+    delays: SmallVec<[Duration; 1]>,
+    data: PixelStore,
+    lost: std::sync::atomic::AtomicBool,
 }
 
 impl PartialEq for RenderImage {
@@ -224,7 +232,10 @@ impl PartialEq for RenderImage {
             id,
             scale_factor: _,
             svg: _,
+            sizes: _,
+            delays: _,
             data: _,
+            lost: _,
         } = self;
         *id == other.id
     }
@@ -239,11 +250,41 @@ impl RenderImage {
     }
 
     fn from_frame_data(data: SmallVec<[ImageFrame; 1]>) -> Self {
+        let sizes = data.iter().map(ImageFrame::size).collect();
+        let delays = data.iter().map(|frame| frame.delay).collect();
         Self {
             id: ImageId::next(),
             scale_factor: 1.0,
             svg: None,
-            data,
+            sizes,
+            delays,
+            data: PixelStore::Retained(data),
+            lost: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Grove: releases CPU-side pixel buffers once uploaded to a window's GPU
+    /// atlas while keeping frame dimensions and durations intact (Patch 97).
+    pub fn release_after_upload(mut self) -> Self {
+        self.data = match self.data {
+            PixelStore::Retained(frames) => {
+                PixelStore::Releasable(parking_lot::Mutex::new(Some(frames)))
+            }
+            releasable => releasable,
+        };
+        self
+    }
+
+    /// Grove: whether a paint needed this image's pixels after they were released.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(SeqCst)
+    }
+
+    /// Grove: whether CPU-side pixel buffers are still held.
+    pub fn has_pixels(&self) -> bool {
+        match &self.data {
+            PixelStore::Retained(_) => true,
+            PixelStore::Releasable(lock) => lock.lock().is_some(),
         }
     }
 
@@ -254,17 +295,50 @@ impl RenderImage {
         Self::from_frames(std::iter::repeat_n(frame, frame_count))
     }
 
-    /// Convert this image into a byte slice.
+    /// Convert this image into a byte slice (returns `None` if released).
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(ImageFrame::as_bytes)
+        match &self.data {
+            PixelStore::Retained(frames) => frames.get(frame_index).map(ImageFrame::as_bytes),
+            PixelStore::Releasable(_) => None,
+        }
+    }
+
+    /// Borrows or moves the pixels of `frame_index` for GPU atlas upload.
+    pub(crate) fn upload_bytes(&self, frame_index: usize) -> Option<Cow<'_, [u8]>> {
+        match &self.data {
+            PixelStore::Retained(frames) => frames
+                .get(frame_index)
+                .map(|frame| Cow::Borrowed(frame.as_bytes())),
+            PixelStore::Releasable(lock) => {
+                let mut guard = lock.lock();
+                let frames = guard.as_mut()?;
+                if frames.len() == 1 && frame_index == 0 {
+                    let frame = guard.take()?.into_iter().next()?;
+                    Some(Cow::Owned(frame.image.into_bytes()))
+                } else {
+                    frames
+                        .get(frame_index)
+                        .map(|frame| Cow::Owned(frame.as_bytes().to_vec()))
+                }
+            }
+        }
+    }
+
+    /// Releases CPU-side pixel buffers after atlas upload if configured.
+    pub(crate) fn uploaded(&self) {
+        if let PixelStore::Releasable(lock) = &self.data {
+            *lock.lock() = None;
+        }
+    }
+
+    /// Marks this image as needing re-decode because its pixels were already released.
+    pub(crate) fn mark_lost(&self) {
+        self.lost.store(true, SeqCst);
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(ImageFrame::size)
-            .unwrap_or_default()
+        self.sizes.get(frame_index).copied().unwrap_or_default()
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -275,15 +349,15 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
-        self.data
+        self.delays
             .get(frame_index)
-            .map(|frame| frame.delay)
+            .copied()
             .unwrap_or(Duration::from_millis(100))
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        self.sizes.len()
     }
 }
 
@@ -291,7 +365,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(ImageFrame::size))
+            .field("size", &self.sizes.first().copied())
             .finish()
     }
 }

@@ -233,6 +233,10 @@ impl WindowInvalidator {
         self.inner.borrow().dirty
     }
 
+    pub(crate) fn is_drawing(&self) -> bool {
+        self.inner.borrow().draw_phase != DrawPhase::None
+    }
+
     /// Marks the window dirty or clean. `now` reads the clock of the window's
     /// app scheduler, for timestamping when the frame became dirty.
     pub(crate) fn set_dirty(
@@ -353,7 +357,7 @@ type AnyObserver = Box<dyn FnMut(&mut Window, &mut App) -> bool + 'static>;
 thread_local! {
     /// Fallback arena used when no app-specific arena is active.
     /// In production, each window draw sets CURRENT_ELEMENT_ARENA to the app's arena.
-    pub(crate) static ELEMENT_ARENA: RefCell<Arena> = RefCell::new(Arena::new(1024 * 1024));
+    pub(crate) static ELEMENT_ARENA: RefCell<Arena> = RefCell::new(Arena::new(crate::arena::ARENA_CHUNK));
 
     /// Points to the current App's element arena during draw operations.
     /// This allows multiple test Apps to have isolated arenas, preventing
@@ -1294,8 +1298,12 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    /// Grove: paint-phase scale + translation transform (`with_element_transform`, Patch 18).
+    element_transform: Option<(f32, Point<Pixels>)>,
     /// Grove: when true, `paint_quad` skips device-pixel snapping (Patch 41-core).
     exact_geometry: bool,
+    /// Grove: count of `on_next_frame` calls for `frames_asked()` (Patch 112).
+    next_frame_asks: Cell<u64>,
     pub(crate) text_selection: crate::text_selection::TextSelectionWindowState,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
@@ -2384,12 +2392,16 @@ impl Window {
             let hit_test = Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(hitbox_id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
+                        // Grove: only the topmost hitbox under the cursor counts, so title-bar
+                        // drag regions never steal clicks from window buttons or bar controls
+                        // above them (Patch 7).
+                        let top = window.mouse_hit_test.ids.first()?;
+                        window
+                            .rendered_frame
+                            .window_control_hitboxes
+                            .iter()
+                            .find(|(_, hitbox_id)| hitbox_id == top)
+                            .map(|(area, _)| *area)
                     })
                     .with_context(|| {
                         format!(
@@ -2481,7 +2493,9 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            element_transform: None,
             exact_geometry: false,
+            next_frame_asks: Cell::new(0),
             text_selection: crate::text_selection::TextSelectionWindowState::default(),
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
@@ -3002,11 +3016,86 @@ impl Window {
 
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+        self.next_frame_asks
+            .set(self.next_frame_asks.get().saturating_add(1));
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
         self.invalidator.wake_platform();
+    }
+
+    /// Grove: monotonic count of frame requests (`on_next_frame` calls plus window dirtyings)
+    /// so gallery/test harnesses can tell when a window has settled at rest (Patch 112).
+    pub fn frames_asked(&self) -> u64 {
+        self.next_frame_asks.get() + self.invalidator.update_count() as u64
+    }
+
+    /// Grove: the cursor style currently under the pointer, if any.
+    pub fn pointer_cursor(&self) -> Option<CursorStyle> {
+        self.rendered_frame.cursor_style(self)
+    }
+
+    /// Grove: hit-test window control areas (`Drag`, `Close`, etc.) at `at`, respecting topmost
+    /// hitbox occlusion (Patches 7, 81b).
+    pub(crate) fn window_control_area_at(&self, at: Point<Pixels>) -> Option<WindowControlArea> {
+        let hit = self.rendered_frame.hit_test(at);
+        let top = hit.ids.first()?;
+        self.rendered_frame
+            .window_control_hitboxes
+            .iter()
+            .find(|(_, hitbox_id)| hitbox_id == top)
+            .map(|(area, _)| *area)
+    }
+
+    /// Grove: whether a text input handler is currently installed on this window (Patch 5).
+    pub fn has_focused_input(&mut self) -> bool {
+        let Some(handler) = self.platform_window.take_input_handler() else {
+            return false;
+        };
+        self.platform_window.set_input_handler(handler);
+        true
+    }
+
+    /// Grove: suppress tooltips for the current frame (called during prepaint by open menu or
+    /// context menu overlays).
+    pub fn suppress_tooltips(&mut self) {
+        self.invalidator.debug_assert_prepaint();
+        self.rendered_frame.records.push_tooltip_suppressor();
+    }
+
+    /// Grove: whether tooltips are currently suppressed by an active menu or context menu overlay.
+    pub fn tooltips_suppressed(&self) -> bool {
+        self.rendered_frame
+            .records
+            .has_tooltip_suppressors(self.invalidator.is_drawing())
+    }
+
+    /// Grove: paint an animated mark (spinner, shimmer) that repaints smoothly each frame while
+    /// visible, and skips work cleanly when clipped out of view (Patches 67, 109).
+    pub fn paint_mark(
+        &mut self,
+        area: Bounds<Pixels>,
+        paint: impl Fn(&mut Window, std::time::Instant) + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if area.intersect(&self.content_mask().bounds).is_empty() {
+            return;
+        }
+        paint(self, crate::clock_now());
+        self.rendered_frame.records.push_moving_mark();
+        self.request_animation_frame();
+    }
+
+    /// Grove: count of visible moving marks painted in the rendered frame (0 when at rest).
+    pub fn moving_marks(&self) -> usize {
+        self.rendered_frame.records.moving_marks_count()
+    }
+
+    /// Grove: whether the platform compositor rotates parts natively without app redraws.
+    /// Always `false` in the cross-platform fork; callers fall back to [`Self::paint_mark`].
+    pub fn can_turn(&self) -> bool {
+        false
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -3089,17 +3178,24 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor();
-        if self.scale_factor != scale_factor {
+        let scale_changed = self.scale_factor != scale_factor;
+        if scale_changed {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        let next_size = self.platform_window.content_size();
+        let size_changed = self.viewport_size != next_size;
+        self.viewport_size = next_size;
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
 
-        self.refresh();
+        // Grove: skip a redundant full refresh on pure window moves where neither viewport size
+        // nor scale factor changed (Patch 20).
+        if size_changed || scale_changed {
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()
@@ -3635,11 +3731,15 @@ impl Window {
         width: Pixels,
         style: &UnderlineStyle,
     ) -> Bounds<ScaledPixels> {
+        let xf = self.xf_scale();
+        let origin = self.xf_point(origin);
+        let width = width * xf;
+        let thickness = style.thickness * xf;
         let scale_factor = self.scale_factor();
         let height = if style.wavy {
-            self.wave_thickness(style.thickness) * 3.
+            self.wave_thickness(thickness) * 3.
         } else {
-            self.snap_stroke(style.thickness)
+            self.snap_stroke(thickness)
         };
         Bounds {
             origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
@@ -3799,7 +3899,7 @@ impl Window {
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: self.cover_bounds(self.xf_bounds(self.content_mask().bounds)),
         }
     }
 
@@ -4839,7 +4939,8 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// Grove: public so deferred overlays can paint with their parent's opacity (Patch 106b).
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -4915,11 +5016,91 @@ impl Window {
     }
 
     /// Obtain the current element opacity. This method should only be called during the
-    /// prepaint phase of element drawing.
+    /// prepaint or paint phase of element drawing.
     #[inline]
-    pub(crate) fn element_opacity(&self) -> f32 {
+    pub fn element_opacity(&self) -> f32 {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.element_opacity
+    }
+
+    /// Grove: paint `f` with a uniform `scale` around `origin` plus `shift` (Patch 18).
+    pub fn with_element_transform<R>(
+        &mut self,
+        scale: f32,
+        origin: Point<Pixels>,
+        shift: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        if (scale - 1.).abs() < 1e-4 && shift.x.0.abs() < 1e-3 && shift.y.0.abs() < 1e-3 {
+            return f(self);
+        }
+        let scale = scale.max(0.001);
+        let inner = point(
+            origin.x * (1. - scale) + shift.x,
+            origin.y * (1. - scale) + shift.y,
+        );
+        let (outer_scale, outer) = self.element_transform.unwrap_or((1., Point::default()));
+        let previous = self.element_transform.replace((
+            scale * outer_scale,
+            point(
+                inner.x * outer_scale + outer.x,
+                inner.y * outer_scale + outer.y,
+            ),
+        ));
+        let result = f(self);
+        self.element_transform = previous;
+        result
+    }
+
+    /// Grove: paint `f` with Gaussian blur `radius` (Stage 3 cross-renderer shader hook).
+    pub fn with_element_blur<R>(&mut self, _radius: Pixels, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        f(self)
+    }
+
+    #[inline]
+    pub(crate) fn xf_scale(&self) -> f32 {
+        self.element_transform.map_or(1., |(scale, _)| scale)
+    }
+
+    #[inline]
+    fn xf_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        match self.element_transform {
+            Some((scale, offset)) => Bounds {
+                origin: point(
+                    bounds.origin.x * scale + offset.x,
+                    bounds.origin.y * scale + offset.y,
+                ),
+                size: bounds.size.map(|v| v * scale),
+            },
+            None => bounds,
+        }
+    }
+
+    #[inline]
+    fn xf_point(&self, at: Point<Pixels>) -> Point<Pixels> {
+        match self.element_transform {
+            Some((scale, offset)) => point(at.x * scale + offset.x, at.y * scale + offset.y),
+            None => at,
+        }
+    }
+
+    #[inline]
+    fn xf_device(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        match self.element_transform {
+            Some((scale, offset)) => {
+                let factor = self.scale_factor();
+                Bounds {
+                    origin: point(
+                        ScaledPixels(bounds.origin.x.0 * scale + offset.x.0 * factor),
+                        ScaledPixels(bounds.origin.y.0 * scale + offset.y.0 * factor),
+                    ),
+                    size: bounds.size.map(|v| ScaledPixels(v.0 * scale)),
+                }
+            }
+            None => bounds,
+        }
     }
 
     /// Obtain the current content mask. This method should only be called during element drawing.
@@ -5202,6 +5383,9 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let xf = self.xf_scale();
+        let bounds = self.xf_bounds(bounds);
+        let corner_radii = corner_radii.map(|r| *r * xf);
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
@@ -5209,13 +5393,14 @@ impl Window {
             if shadow.inset {
                 continue;
             }
-            let shape_bounds =
-                self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
+            let shape_bounds = self.cover_bounds(
+                (bounds + shadow.offset.map(|v| v * xf)).dilate(shadow.spread_radius * xf),
+            );
             if shape_bounds.is_empty() {
                 continue;
             }
             // Grove: CSS `box-shadow` blur radius is 2 * Gaussian sigma (Patches 62, 63).
-            let blur_radius = (shadow.blur_radius * 0.5).scale(scale_factor);
+            let blur_radius = (shadow.blur_radius * 0.5 * xf).scale(scale_factor);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius,
@@ -5243,6 +5428,9 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let xf = self.xf_scale();
+        let bounds = self.xf_bounds(bounds);
+        let corner_radii = corner_radii.map(|r| *r * xf);
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
@@ -5252,19 +5440,20 @@ impl Window {
             if !shadow.inset {
                 continue;
             }
-            let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+            let spread = shadow.spread_radius * xf;
+            let hole = (bounds + shadow.offset.map(|v| v * xf)).dilate(-spread);
             // Clamp at zero so a large spread can't produce negative radii, which would
             // break the SDF in the shader.
             let zero = Pixels::ZERO;
             let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
+                top_left: (corner_radii.top_left - spread).max(zero),
+                top_right: (corner_radii.top_right - spread).max(zero),
+                bottom_right: (corner_radii.bottom_right - spread).max(zero),
+                bottom_left: (corner_radii.bottom_left - spread).max(zero),
             };
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
-                blur_radius: (shadow.blur_radius * 0.5).scale(scale_factor),
+                blur_radius: (shadow.blur_radius * 0.5 * xf).scale(scale_factor),
                 bounds: element_bounds,
                 content_mask,
                 corner_radii: element_corner_radii,
@@ -5335,18 +5524,23 @@ impl Window {
 
         let opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
-        let (snapped_bounds, snapped_border_widths, corner_radii) = if self.exact_geometry {
-            (
-                quad.bounds.scale(scale_factor),
-                quad.border_widths.scale(scale_factor),
-                quad.corner_radii.scale(scale_factor),
-            )
-        } else {
-            let bounds = self.snap_bounds(quad.bounds);
-            let borders = self.snap_border_widths(quad.border_widths);
-            let radii = self.snap_corner_radii(quad.corner_radii, quad.bounds.size, bounds.size);
-            (bounds, borders, radii)
-        };
+        let xf = self.xf_scale();
+        let quad_bounds = self.xf_bounds(quad.bounds);
+        let quad_borders = quad.border_widths.map(|w| *w * xf);
+        let quad_radii = quad.corner_radii.map(|r| *r * xf);
+        let (snapped_bounds, snapped_border_widths, corner_radii) =
+            if self.exact_geometry || self.element_transform.is_some() {
+                (
+                    quad_bounds.scale(scale_factor),
+                    quad_borders.scale(scale_factor),
+                    quad_radii.scale(scale_factor),
+                )
+            } else {
+                let bounds = self.snap_bounds(quad_bounds);
+                let borders = self.snap_border_widths(quad_borders);
+                let radii = self.snap_corner_radii(quad_radii, quad_bounds.size, bounds.size);
+                (bounds, borders, radii)
+            };
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
@@ -5457,7 +5651,15 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let (path, content_mask) = match self.element_transform {
+            Some((scale, offset)) => (
+                path.transformed(scale, offset),
+                ContentMask {
+                    bounds: self.xf_bounds(self.content_mask().bounds),
+                },
+            ),
+            None => (path, self.content_mask()),
+        };
         let opacity = self.element_opacity();
         let color: Background = color.into();
         self.rendered_frame.insert_primitive(PaintedPath::new(
@@ -5494,7 +5696,10 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let height = style.thickness;
+        let xf = self.xf_scale();
+        let origin = self.xf_point(origin);
+        let width = width * xf;
+        let height = style.thickness * xf;
         let bounds = Bounds {
             origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
             size: size(self.snap_stroke(width), self.snap_stroke(height)),
@@ -5503,10 +5708,10 @@ impl Window {
 
         self.rendered_frame.insert_primitive(Underline {
             order: 0,
-            wave_thickness: self.wave_thickness(style.thickness),
+            wave_thickness: self.wave_thickness(height),
             bounds,
             content_mask: self.snapped_content_mask(),
-            thickness: self.snap_stroke(style.thickness),
+            thickness: self.snap_stroke(height),
             color: style.color.unwrap_or_default().opacity(opacity),
             wavy: false.into(),
         });
@@ -5611,13 +5816,19 @@ impl Window {
             dilation: state.dilation,
         };
 
+        let cull_bounds = if self.element_transform.is_some() {
+            self.cover_bounds(self.content_mask().bounds)
+        } else {
+            state.content_mask.bounds
+        };
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
             integer_origin,
-            state.content_mask.bounds,
+            cull_bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
         )? {
+            let bounds = self.xf_device(bounds);
             if state.subpixel_rendering {
                 self.rendered_frame.insert_primitive(SubpixelSprite {
                     order: 0,
@@ -5686,13 +5897,19 @@ impl Window {
             dilation: 0,
         };
 
+        let cull_bounds = if self.element_transform.is_some() {
+            self.cover_bounds(self.content_mask().bounds)
+        } else {
+            state.content_mask.bounds
+        };
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
             integer_origin,
-            state.content_mask.bounds,
+            cull_bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
         )? {
+            let bounds = self.xf_device(bounds);
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
                 pad: 0,
@@ -5774,9 +5991,11 @@ impl Window {
         );
         let content_mask = self.snapped_content_mask();
         let svg_bounds = Bounds::centered_at(bounds.center(), size(width, height));
-        let final_bounds = svg_bounds
-            .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
-            .map_size(|size| size.ceil());
+        let final_bounds = self.xf_device(
+            svg_bounds
+                .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
+                .map_size(|size| size.ceil()),
+        );
 
         let sprite = MonochromeSprite {
             order: 0,
@@ -5825,10 +6044,10 @@ impl Window {
         }
 
         let svg_bounds = data.svg.is_some().then(|| self.snap_bounds(image_bounds));
-        let visible_bounds_snapped = match svg_bounds {
+        let visible_bounds_snapped = self.xf_device(match svg_bounds {
             Some(svg_bounds) => self.snap_bounds(bounds).intersect(&svg_bounds),
             None => self.snap_bounds(visible_bounds),
-        };
+        });
         let content_mask = self.snapped_content_mask();
         if visible_bounds_snapped
             .intersect(&content_mask.bounds)
@@ -5897,7 +6116,7 @@ impl Window {
         };
 
         let corner_radii = corner_radii
-            .scale(self.scale_factor())
+            .scale(self.scale_factor() * self.xf_scale())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
         let opacity = self.element_opacity();
 

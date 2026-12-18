@@ -1045,6 +1045,8 @@ pub struct App {
     quit_observers: SingleSubscriberSet<QuitHandler>,
     restart_observers: SingleSubscriberSet<Handler>,
     window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
+    /// Grove: see [`App::on_window_destroyed`].
+    window_destroyed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances (important for tests where multiple Apps run concurrently).
@@ -1082,6 +1084,7 @@ pub struct App {
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    home_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1189,6 +1192,7 @@ impl App {
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
                 current_window_by_entity: FxHashMap::default(),
+                home_window_by_entity: FxHashMap::default(),
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
@@ -1210,6 +1214,7 @@ impl App {
                 restart_path: None,
                 restart_arguments: Vec::new(),
                 window_closed_observers: SingleSubscriberSet::new(),
+                window_destroyed_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
                 prompt_builder: Some(PromptBuilder::Default),
@@ -1227,8 +1232,8 @@ impl App {
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
-                element_arena: Rc::new(RefCell::new(Arena::new(1024 * 1024))),
-                event_arena: Arena::new(1024 * 1024),
+                element_arena: Rc::new(RefCell::new(Arena::new(crate::arena::ARENA_CHUNK))),
+                event_arena: Arena::new(crate::arena::ARENA_CHUNK),
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
@@ -2573,6 +2578,7 @@ impl App {
                 self.event_listeners.remove(&entity_id);
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
+                self.home_window_by_entity.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
                 }
@@ -2655,6 +2661,7 @@ impl App {
         // rendered.
         if let Some(id) = window {
             self.current_window_by_entity.insert(entity.entity_id(), id);
+            self.home_window_by_entity.insert(entity.entity_id(), id);
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {
@@ -3245,6 +3252,16 @@ impl App {
         self.window_closed_observers.insert(Box::new(on_closed))
     }
 
+    /// Grove: register a callback to run once the platform has finished
+    /// destroying a closed window's native surface.
+    pub fn on_window_destroyed(
+        &self,
+        on_destroyed: impl FnMut(&mut App, WindowId) + 'static,
+    ) -> Subscription {
+        self.window_destroyed_observers
+            .insert(Box::new(on_destroyed))
+    }
+
     pub(crate) fn clear_pending_keystrokes(&mut self) {
         for window in self.windows() {
             window
@@ -3515,7 +3532,34 @@ impl App {
                                 windows.remove(&window_id);
                             }
                             if cx.current_window_by_entity.get(&entity_id) == Some(&window_id) {
-                                cx.current_window_by_entity.remove(&entity_id);
+                                // Grove: an entity drawn by a second window falls back to another
+                                // live window it lives in, or its creation window, rather than
+                                // dropping its current window while the home window is tray-hidden.
+                                let other = cx
+                                    .window_invalidators_by_entity
+                                    .get(&entity_id)
+                                    .and_then(|windows| {
+                                        windows
+                                            .keys()
+                                            .find(|id| cx.windows.contains_key(**id))
+                                            .copied()
+                                    })
+                                    .or_else(|| {
+                                        cx.home_window_by_entity
+                                            .get(&entity_id)
+                                            .copied()
+                                            .filter(|id| {
+                                                *id != window_id && cx.windows.contains_key(*id)
+                                            })
+                                    });
+                                match other {
+                                    Some(id) => {
+                                        cx.current_window_by_entity.insert(entity_id, id);
+                                    }
+                                    None => {
+                                        cx.current_window_by_entity.remove(&entity_id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3524,6 +3568,21 @@ impl App {
                         callback(cx, window_id);
                         true
                     });
+
+                    // Grove: wait for the platform window handle to drop before firing
+                    // `on_window_destroyed` observers.
+                    let (done, destroyed) = oneshot::channel::<()>();
+                    window.platform_window.on_destroyed(Box::new(done));
+                    cx.spawn(async move |cx| {
+                        let _ = destroyed.await;
+                        cx.update(|cx| {
+                            cx.window_destroyed_observers.clone().retain(|callback| {
+                                callback(cx, window_id);
+                                true
+                            });
+                        });
+                    })
+                    .detach();
 
                     let quit_on_empty = match cx.quit_mode {
                         QuitMode::Explicit => false,
