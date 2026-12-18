@@ -701,17 +701,28 @@ impl Scheduler for TestScheduler {
         if self.state.lock().blocking.enabled {
             self.state.lock().blocking.pending += 1;
             let thread = self.thread.clone();
-            let completion = mem::DropGuard::new(self.state.clone(), move |state| {
-                let mut state = state.lock();
-                state.blocking.workers.remove(&thread::current().id());
-                state.blocking.pending -= 1;
-                state.blocking.completed_since_poll = true;
-                state.unparked = true;
-                drop(state);
-                thread.unpark();
-            });
+            struct BlockingCompletion {
+                state: Arc<Mutex<SchedulerState>>,
+                thread: Thread,
+            }
+            impl Drop for BlockingCompletion {
+                fn drop(&mut self) {
+                    let mut state = self.state.lock();
+                    state.blocking.workers.remove(&thread::current().id());
+                    state.blocking.pending -= 1;
+                    state.blocking.completed_since_poll = true;
+                    state.unparked = true;
+                    drop(state);
+                    self.thread.unpark();
+                }
+            }
+            let completion = BlockingCompletion {
+                state: self.state.clone(),
+                thread,
+            };
             blocking::unblock(move || {
                 completion
+                    .state
                     .lock()
                     .blocking
                     .workers

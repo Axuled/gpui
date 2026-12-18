@@ -1305,21 +1305,25 @@ mod tests {
         SystemNotificationResponse, TestAppContext,
     };
     use std::cell::{Cell, RefCell};
-    use std::mem::DropGuard;
     use std::path::PathBuf;
     use std::rc::Rc;
 
-    fn expect_shutdown(app: &App, check_cleanup: impl Fn() + 'static) {
-        let completed = Rc::new(DropGuard::new(Cell::new(false), |completed| {
+    struct CompletedGuard(Cell<bool>);
+    impl Drop for CompletedGuard {
+        fn drop(&mut self) {
             assert!(
-                completed.get() || std::thread::panicking(),
+                self.0.get() || std::thread::panicking(),
                 "quit future was not polled"
             );
-        }));
+        }
+    }
+
+    fn expect_shutdown(app: &App, check_cleanup: impl Fn() + 'static) {
+        let completed = Rc::new(CompletedGuard(Cell::new(false)));
         app.on_app_quit(move |_| {
             check_cleanup();
             let completed = completed.clone();
-            async move { completed.set(true) }
+            async move { completed.0.set(true) }
         })
         .detach();
     }
