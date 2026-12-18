@@ -6,6 +6,9 @@ use crate::Inspector;
 use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
+mod pace;
+pub use pace::{MarkPace, WheelGlide};
+
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{

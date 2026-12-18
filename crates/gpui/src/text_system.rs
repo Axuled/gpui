@@ -318,6 +318,40 @@ pub struct TextSystem {
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
+    registered_families: RwLock<FxHashSet<String>>,
+    unregistered_families: Mutex<FxHashSet<SharedString>>,
+    checked_families: RwLock<FxHashSet<SharedString>>,
+}
+
+/// Built-in font family names an app may request without calling [`TextSystem::add_fonts`].
+pub const SYSTEM_FONT_FAMILIES: &[&str] = &[
+    ".SystemUIFont",
+    ".ZedSans",
+    ".ZedMono",
+    "Segoe UI",
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+    "Consolas",
+];
+
+fn extract_font_family_names(data: &[u8]) -> Vec<String> {
+    use skrifa::{MetadataProvider as _, raw::FileRef, string::StringId};
+
+    let Ok(file) = FileRef::new(data) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for font in file.fonts().flatten() {
+        for id in [StringId::FAMILY_NAME, StringId::TYPOGRAPHIC_FAMILY_NAME] {
+            for s in font.localized_strings(id) {
+                let name = s.to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -435,7 +469,45 @@ impl TextSystem {
                 generation: missing_glyph_generation,
                 receiver,
             })),
+            registered_families: RwLock::default(),
+            unregistered_families: Mutex::default(),
+            checked_families: RwLock::default(),
         }
+    }
+
+    /// Returns sorted font families requested by name that were neither registered via
+    /// [`Self::add_fonts`] nor listed in [`SYSTEM_FONT_FAMILIES`].
+    pub fn unregistered_families(&self) -> Vec<SharedString> {
+        let mut families: Vec<_> = self.unregistered_families.lock().iter().cloned().collect();
+        families.sort_unstable();
+        families
+    }
+
+    fn note_family(&self, family: &SharedString) {
+        if self.checked_families.read().contains(family) {
+            return;
+        }
+        let lower = family.to_lowercase();
+        let known = SYSTEM_FONT_FAMILIES
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(family))
+            || self.registered_families.read().contains(&lower);
+        self.checked_families.write().insert(family.clone());
+        if !known && self.unregistered_families.lock().insert(family.clone()) {
+            log::warn!(
+                "font family '{family}' was not registered via add_fonts: drawing from system fonts or fallback"
+            );
+        }
+    }
+
+    /// Routes text in `base` larger than `above` px to optical-size variable family `variable`.
+    pub fn set_optical_family(&self, base: &str, variable: &str, above: f32) {
+        self.platform_text_system
+            .set_optical_family(base, variable, above);
+        *self.fonts.write() = FontCache::default();
+        self.raster_bounds.write().clear();
+        self.wrapper_pool.lock().clear();
+        self.font_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Get sorted, unique font family names available to the platform text system.
@@ -497,7 +569,29 @@ impl TextSystem {
     /// after installation. Acquire a new line wrapper to use the updated fonts.
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.platform_text_system.add_fonts(fonts)?;
+        let names: Vec<String> = fonts
+            .iter()
+            .flat_map(|f| extract_font_family_names(f))
+            .map(|n| n.to_lowercase())
+            .collect();
+        let added: Vec<String> = {
+            let mut registered = self.registered_families.write();
+            names
+                .into_iter()
+                .filter(|n| registered.insert(n.clone()))
+                .collect()
+        };
+        if let Err(err) = self.platform_text_system.add_fonts(fonts) {
+            let mut registered = self.registered_families.write();
+            for name in &added {
+                registered.remove(name);
+            }
+            return Err(err);
+        }
+        self.unregistered_families
+            .lock()
+            .retain(|f| !added.contains(&f.to_lowercase()));
+        self.checked_families.write().clear();
         *self.fonts.write() = FontCache::default();
         self.raster_bounds.write().clear();
         self.missing_glyph_reporter.reset();
@@ -740,6 +834,7 @@ impl TextSystem {
     }
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
+        self.note_family(&font.family);
         let mut font_error = None;
         let font_id = {
             let mut font_ids = self.fonts.upgradable_read();

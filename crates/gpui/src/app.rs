@@ -1029,6 +1029,7 @@ pub struct App {
     keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     keyboard_layout_observers: SingleSubscriberSet<Handler>,
     text_scale_factor_observers: SingleSubscriberSet<Handler>,
+    reduce_motion_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
     thermal_state_observers: SingleSubscriberSet<Handler>,
     display_observers: SingleSubscriberSet<DisplayHandler>,
@@ -1088,6 +1089,7 @@ pub struct App {
     #[cfg(any(test, feature = "test-support", debug_assertions))]
     name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    pub(crate) text_stroke_firmness: Rc<Cell<f32>>,
 
     window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
@@ -1149,6 +1151,7 @@ impl App {
                 platform: platform.clone(),
                 text_system: text_system.clone(),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
+                text_stroke_firmness: Rc::new(Cell::new(0.0)),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
@@ -1190,6 +1193,7 @@ impl App {
                 keystroke_interceptors: SingleSubscriberSet::new(),
                 keyboard_layout_observers: SingleSubscriberSet::new(),
                 text_scale_factor_observers: SingleSubscriberSet::new(),
+                reduce_motion_observers: SingleSubscriberSet::new(),
                 missing_glyph_callback: Rc::default(),
                 thermal_state_observers: SingleSubscriberSet::new(),
                 display_observers: SingleSubscriberSet::new(),
@@ -1563,8 +1567,22 @@ impl App {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
+            self.reduce_motion_observers
+                .clone()
+                .retain(|callback| (callback)(self));
             self.refresh_windows();
         }
+    }
+
+    /// Invokes `callback` whenever [`App::reduce_motion`] changes.
+    pub fn observe_reduce_motion(
+        &self,
+        mut callback: impl FnMut(&mut App) + 'static,
+    ) -> Subscription {
+        self.reduce_motion_observers.insert(Box::new(move |cx| {
+            callback(cx);
+            true
+        }))
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called
@@ -2123,14 +2141,34 @@ impl App {
         self.platform.read_from_clipboard_async()
     }
 
-    /// Sets the text rendering mode for the application.
+    /// Sets the text rendering mode for the application and refreshes open windows when changed.
     pub fn set_text_rendering_mode(&mut self, mode: TextRenderingMode) {
-        self.text_rendering_mode.set(mode);
+        if self.text_rendering_mode.replace(mode) != mode {
+            self.refresh_windows();
+        }
     }
 
     /// Returns the current text rendering mode for the application.
     pub fn text_rendering_mode(&self) -> TextRenderingMode {
         self.text_rendering_mode.get()
+    }
+
+    /// Sets the minimum text stroke firmness floor (`0.0` = platform default; higher values firm
+    /// light-on-dark glyphs on Windows ClearType/grayscale). Negative or non-finite values clamp to `0.0`.
+    pub fn set_text_stroke_firmness(&mut self, firmness: f32) {
+        let firmness = if firmness.is_finite() && firmness > 0.0 {
+            firmness
+        } else {
+            0.0
+        };
+        if self.text_stroke_firmness.replace(firmness).to_bits() != firmness.to_bits() {
+            self.refresh_windows();
+        }
+    }
+
+    /// Returns the current text stroke firmness floor ([`Self::set_text_stroke_firmness`]).
+    pub fn text_stroke_firmness(&self) -> f32 {
+        self.text_stroke_firmness.get()
     }
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]

@@ -1868,6 +1868,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
+    /// Routes text in `base` larger than `above` px to optical-size variable family `variable`.
+    fn set_optical_family(&self, _base: &str, _variable: &str, _above: f32) {}
     /// Get metrics for a font.
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
     /// Get the glyph's ink bounds in unscaled font units, with y increasing

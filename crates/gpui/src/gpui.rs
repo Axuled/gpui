@@ -44,6 +44,7 @@ mod element;
 mod elements;
 mod executor;
 mod file_system;
+mod float;
 mod focus;
 mod geometry;
 mod gestures;
@@ -184,6 +185,10 @@ pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
     Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt,
     ThreadPriority, Timer,
+};
+pub use float::{
+    Align, Floats, MenuMotion, Side, TooltipMotion, float_limits, float_trigger, place_float,
+    place_float_on,
 };
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
 pub use geometry::{
@@ -336,7 +341,7 @@ pub use text_system::{
     FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, GlyphRasterData, IndentAdjustment,
     InvalidFontFeatureTag, LineFragment, LineLayout, LineWrapper, LineWrapperHandle, MissingGlyph,
     MissingGlyphSink, PlacedLine, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, StrikethroughStyle,
+    SYSTEM_FONT_FAMILIES, ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, StrikethroughStyle,
     StrikethroughStyleRefinement, TextAlign, TextRun, TextSystem, TruncateFrom, UnderlineStyle,
     UnderlineStyleRefinement, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine,
     WrappedLineLayout, font, font_name_with_fallbacks, font_name_with_fallbacks_shared,
@@ -352,10 +357,10 @@ pub use window::DebugBelow;
 pub use window::{
     A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_WINDOW_SIZE, DismissEvent,
     DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
-    Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
-    PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
-    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
-    outline, quad,
+    Focusable, Hitbox, HitboxBehavior, ManagedView, MarkPace, NativeView, PaintQuad,
+    PendingInputStatus, PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse,
+    RenderablePromptHandle, TooltipId, WheelGlide, Window, WindowControlArea, WindowHandle,
+    WindowId, fallback_prompt_renderer, fill, outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]
