@@ -75,6 +75,11 @@ struct StateInner {
     /// gave the items. Rows spliced in later and rows a width change forgets get it again,
     /// until a new hint replaces it or a reset without a height clears it.
     item_height_hint: Option<Pixels>,
+    /// Grove: while held, layout does not backfill upward when items shrink (Patch 70).
+    hold: bool,
+    /// Grove: monotonic counter incremented on every mutating `ListState` call so cached
+    /// list hosts invalidate on programmatic scroll/splice/reset.
+    mutation_version: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -325,7 +330,56 @@ impl ListState {
             item_measurement_ready: None,
             follow_state: FollowState::default(),
             item_height_hint: None,
+            hold: false,
+            mutation_version: 0,
         })))
+    }
+
+    pub(crate) fn identity_key(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const () as usize
+    }
+
+    pub(crate) fn scroll_top_px(&self) -> Pixels {
+        let state = self.0.borrow();
+        state.scroll_top(&state.logical_scroll_top())
+    }
+
+    pub(crate) fn step_scroll_by(
+        &self,
+        distance: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let current_view = window.current_view();
+        let mut state = self.0.borrow_mut();
+        let Some(bounds) = state.last_layout_bounds else {
+            return false;
+        };
+        let mut scroll_top = state.logical_scroll_top();
+        let before = state.scroll_top(&scroll_top);
+        state.scroll(
+            &mut scroll_top,
+            bounds.size.height,
+            -distance,
+            current_view,
+            window,
+            cx,
+        );
+        let after = state.scroll_top(&scroll_top);
+        (after - before).abs() > px(0.01)
+    }
+
+    /// Grove: monotonic counter bumped on every mutating `ListState` method.
+    pub fn mutation_version(&self) -> u64 {
+        self.0.borrow().mutation_version
+    }
+
+    /// Grove: while held, layout keeps the scroll top in place when items shrink instead of
+    /// backfilling upward (Patch 70).
+    pub fn hold_offset(&self, hold: bool) {
+        let mut state = self.0.borrow_mut();
+        state.hold = hold;
+        state.bump_mutation();
     }
 
     fn unmeasured_items(count: usize, size_hint: Option<Size<Pixels>>) -> SumTree<ListItem> {
@@ -342,7 +396,10 @@ impl ListState {
     ///
     /// This is useful for ensuring that the scrollbar size is correct instead of based on only rendered elements.
     pub fn measure_all(self) -> Self {
-        self.0.borrow_mut().measuring_behavior = ListMeasuringBehavior::Measure(false);
+        let mut state = self.0.borrow_mut();
+        state.measuring_behavior = ListMeasuringBehavior::Measure(false);
+        state.bump_mutation();
+        drop(state);
         self
     }
 
@@ -364,6 +421,7 @@ impl ListState {
                 }),
                 (),
             );
+            state.bump_mutation();
         }
         self
     }
@@ -383,6 +441,7 @@ impl ListState {
     }
 
     fn reset_with_size_hint(&self, count: usize, size_hint: Option<Size<Pixels>>) {
+        crate::elements::smooth_scroll::list_cancel(self);
         let mut state = self.0.borrow_mut();
         state.reset = true;
         state.measuring_behavior.reset();
@@ -390,6 +449,7 @@ impl ListState {
         state.scrollbar_drag_start_height = None;
         state.item_height_hint = size_hint.map(|hint| hint.height);
         state.items = Self::unmeasured_items(count, size_hint);
+        state.bump_mutation();
     }
 
     /// Remeasure all items while preserving proportional scroll position.
@@ -414,6 +474,7 @@ impl ListState {
 
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, mode: ScrollAnchorMode) {
         let state = &mut *self.0.borrow_mut();
+        state.bump_mutation();
 
         if let Some(anchor) = state.scroll_anchor.as_mut()
             && range.contains(&anchor.position.item_ix)
@@ -502,6 +563,7 @@ impl ListState {
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
         let state = &mut *self.0.borrow_mut();
+        state.bump_mutation();
 
         let mut spliced_count = 0;
         let replacements = focus_handles.into_iter().map(|focus_handle| {
@@ -548,9 +610,11 @@ impl ListState {
         if distance == px(0.) {
             return;
         }
+        crate::elements::smooth_scroll::list_cancel(self);
 
         let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        state.bump_mutation();
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -582,7 +646,9 @@ impl ListState {
     /// always show the bottom of the last item — even when that item is still
     /// growing (e.g. during streaming).
     pub fn scroll_to_end(&self) {
+        crate::elements::smooth_scroll::list_cancel(self);
         let state = &mut *self.0.borrow_mut();
+        state.bump_mutation();
         let item_count = state.items.summary().count;
         state.set_scroll_anchor(Some(ListOffset {
             item_ix: item_count,
@@ -595,10 +661,14 @@ impl ListState {
     /// scrolls back to the bottom. In `Normal` mode, no automatic
     /// following occurs.
     pub fn set_follow_mode(&self, mode: FollowMode) {
+        if matches!(mode, FollowMode::Tail) {
+            crate::elements::smooth_scroll::list_cancel(self);
+        }
         if mode == FollowMode::Normal {
             self.pause_following_tail();
         }
         let state = &mut *self.0.borrow_mut();
+        state.bump_mutation();
 
         match mode {
             FollowMode::Normal => {
@@ -654,12 +724,17 @@ impl ListState {
 
     /// Scroll the list to the given offset
     pub fn scroll_to(&self, scroll_top: ListOffset) {
-        self.0.borrow_mut().scroll_to(scroll_top);
+        crate::elements::smooth_scroll::list_cancel(self);
+        let mut state = self.0.borrow_mut();
+        state.scroll_to(scroll_top);
+        state.bump_mutation();
     }
 
     /// Scrolls until the item is fully visible, pausing tail-following away from the end.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
+        crate::elements::smooth_scroll::list_cancel(self);
         let state = &mut *self.0.borrow_mut();
+        state.bump_mutation();
 
         let item_count = state.items.summary().count;
         if ix >= item_count {
@@ -786,7 +861,10 @@ impl ListState {
 
     /// Set the offset from the scrollbar
     pub fn set_offset_from_scrollbar(&self, point: Point<Pixels>) {
-        self.0.borrow_mut().set_offset_from_scrollbar(point);
+        crate::elements::smooth_scroll::list_cancel(self);
+        let mut state = self.0.borrow_mut();
+        state.set_offset_from_scrollbar(point);
+        state.bump_mutation();
     }
 
     /// Returns the maximum scroll offset according to the items we have measured.
@@ -870,6 +948,10 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    fn bump_mutation(&mut self) {
+        self.mutation_version = self.mutation_version.wrapping_add(1);
+    }
+
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
         let padding = self.last_padding.unwrap_or_default();
@@ -1187,7 +1269,7 @@ impl StateInner {
         if reveal_space > px(0.) {
             backfill = backfill.max(reveal_space);
         }
-        if !provisional && backfill > -scroll_top.offset_in_item {
+        if !self.hold && !provisional && backfill > -scroll_top.offset_in_item {
             let forward_layout_count = item_layouts.len();
             let forward_focused = rendered_focused_item;
             while backfill > px(0.) {
@@ -1582,6 +1664,7 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) -> ListPrepaintState {
+        crate::elements::smooth_scroll::list_step(&self.state, window, cx);
         let state = &mut *self.state.0.borrow_mut();
         state.reset = false;
 
@@ -1660,12 +1743,51 @@ impl Element for List {
         let height = bounds.size.height;
         let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
+        {
+            let state = list_state.clone();
+            window.on_mouse_event(move |e: &crate::MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if crate::elements::smooth_scroll::list_auto_active() {
+                    crate::elements::smooth_scroll::list_stop_auto();
+                    cx.stop_propagation();
+                    cx.notify(current_view);
+                    return;
+                }
+                if e.button == crate::MouseButton::Middle && hitbox_id.should_handle_scroll(window)
+                {
+                    crate::elements::smooth_scroll::list_start_auto(&state, e.position);
+                    cx.stop_propagation();
+                    cx.notify(current_view);
+                }
+            });
+            let state = list_state.clone();
+            window.on_mouse_event(move |e: &crate::MouseUpEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && e.button == crate::MouseButton::Middle
+                    && crate::elements::smooth_scroll::list_release_auto(&state, e.position)
+                {
+                    cx.stop_propagation();
+                    cx.notify(current_view);
+                }
+            });
+        }
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                let pixel_delta = event.delta.pixel_delta(px(20.));
+                if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
+                    if pixel_delta.y != px(0.) {
+                        crate::elements::smooth_scroll::list_push(&list_state, -pixel_delta.y);
+                        cx.notify(current_view);
+                    }
+                    return;
+                }
+                crate::elements::smooth_scroll::list_cancel(&list_state);
                 list_state.0.borrow_mut().scroll(
                     &mut scroll_top,
                     height,
-                    event.delta.pixel_delta(px(20.)).y,
+                    pixel_delta.y,
                     current_view,
                     window,
                     cx,

@@ -2735,7 +2735,7 @@ pub struct Pixels(pub(crate) f32);
 /// the viewport origin so the result retains subpixel precision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Add, AddAssign, Sub, Neg, Div)]
 #[repr(transparent)]
-pub(crate) struct PrecisePixels(f64);
+pub(crate) struct PrecisePixels(pub(crate) f64);
 
 impl PrecisePixels {
     pub(crate) const ZERO: Self = Self(0.);

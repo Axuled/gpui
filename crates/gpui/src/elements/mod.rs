@@ -8,6 +8,7 @@ mod image_cache;
 mod img;
 mod interactivity;
 mod list;
+pub(crate) mod smooth_scroll;
 mod surface;
 mod svg;
 mod text;

@@ -22,6 +22,18 @@ pub struct Anchored {
     placement: Placement,
     position_mode: AnchoredPositionMode,
     offset: Option<Point<Pixels>>,
+    /// Grove: trigger bounds when placed around something via `around`/`around_parent`.
+    around: Option<Around>,
+    trigger: Option<Bounds<Pixels>>,
+    id: Option<crate::ElementId>,
+}
+
+#[derive(Clone, Copy)]
+struct Around {
+    target: Option<Bounds<Pixels>>,
+    side: crate::Side,
+    align: crate::Align,
+    gap: Pixels,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +56,9 @@ pub fn anchored() -> Anchored {
         placement: Placement::InPlace,
         position_mode: AnchoredPositionMode::Window,
         offset: None,
+        around: None,
+        trigger: None,
+        id: None,
     }
 }
 
@@ -90,6 +105,42 @@ impl Anchored {
         self
     }
 
+    /// Grove: opens on `side` of `target` (window coordinates), `gap` away, aligned by
+    /// `align`, flipped and slid to stay within the viewport (`place_float_on`, Patch 66).
+    pub fn around(
+        mut self,
+        target: Bounds<Pixels>,
+        side: crate::Side,
+        align: crate::Align,
+        gap: Pixels,
+    ) -> Self {
+        self.around = Some(Around {
+            target: Some(target),
+            side,
+            align,
+            gap,
+        });
+        self
+    }
+
+    /// Grove: names this anchored element so `around`/`around_parent` floats animate in
+    /// using `Floats::menu_motion` (Patch 108).
+    pub fn id(mut self, id: impl Into<crate::ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Grove: opens on `side` of its parent's box, `gap` away, aligned by `align` (Patch 66).
+    pub fn around_parent(mut self, side: crate::Side, align: crate::Align, gap: Pixels) -> Self {
+        self.around = Some(Around {
+            target: None,
+            side,
+            align,
+            gap,
+        });
+        self
+    }
+
     /// Snap to window edge instead of switching anchor corner when an overflow would occur.
     pub fn snap_to_window(mut self) -> Self {
         self.fit_mode = AnchoredFitMode::SnapToWindow;
@@ -111,10 +162,10 @@ impl ParentElement for Anchored {
 
 impl Element for Anchored {
     type RequestLayoutState = AnchoredState;
-    type PrepaintState = ();
+    type PrepaintState = Option<(f32, Point<Pixels>)>;
 
     fn id(&self) -> Option<crate::ElementId> {
-        None
+        self.id.clone()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -128,6 +179,21 @@ impl Element for Anchored {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
+        if self.around.is_some() {
+            let mut style = Style {
+                position: Position::Absolute,
+                ..Style::default()
+            };
+            style.inset = Edges::all(px(0.).into());
+            let layout_id = window.request_layout(style, [], cx);
+            return (
+                layout_id,
+                AnchoredState {
+                    child_layout_ids: SmallVec::new(),
+                },
+            );
+        }
+
         let child_layout_ids = self
             .children
             .iter_mut()
@@ -147,15 +213,57 @@ impl Element for Anchored {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
+        if let Some(around) = self.around {
+            let target = around.target.unwrap_or(bounds);
+            let limits = crate::float_limits(window, cx);
+            let floats = crate::Floats::of(cx);
+            let mut opened = around.side;
+            let trigger =
+                (target.size.width > px(0.) && target.size.height > px(0.)).then_some(target);
+            self.trigger = trigger;
+            for child in &mut self.children {
+                crate::float::with_float_trigger(trigger, || {
+                    let size =
+                        child.layout_as_root(crate::AvailableSpace::min_size(), window, cx);
+                    let (at, side) = crate::place_float_on(
+                        target,
+                        size,
+                        around.side,
+                        around.align,
+                        around.gap,
+                        limits,
+                        floats.margin,
+                    );
+                    opened = side;
+                    child.prepaint_at(point(at.origin.x.round(), at.origin.y.round()), window, cx);
+                });
+            }
+            let (Some(id), Some(motion)) = (id, floats.menu_motion) else {
+                return None;
+            };
+            let now = crate::clock_now();
+            let since = window.with_element_state(id, |first: Option<std::time::Instant>, _| {
+                let first = first.unwrap_or(now);
+                (first, first)
+            });
+            let (opacity, shift, done) =
+                motion.opening(opened, now.saturating_duration_since(since));
+            if done {
+                return None;
+            }
+            window.request_animation_frame();
+            return Some((opacity, shift));
+        }
+
         if request_layout.child_layout_ids.is_empty() {
-            return;
+            return None;
         }
 
         let children_bounds = request_layout
@@ -288,7 +396,8 @@ impl Element for Anchored {
             for child in &mut self.children {
                 child.prepaint(window, cx);
             }
-        })
+        });
+        None
     }
 
     fn paint(
@@ -297,12 +406,24 @@ impl Element for Anchored {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let trigger = self.trigger;
+        if let Some((opacity, shift)) = *prepaint {
+            let children = &mut self.children;
+            window.with_element_opacity(Some(opacity), |window| {
+                window.with_element_transform(1., point(px(0.), px(0.)), shift, |window| {
+                    for child in children.iter_mut() {
+                        crate::float::with_float_trigger(trigger, || child.paint(window, cx));
+                    }
+                })
+            });
+            return;
+        }
         for child in &mut self.children {
-            child.paint(window, cx);
+            crate::float::with_float_trigger(trigger, || child.paint(window, cx));
         }
     }
 }

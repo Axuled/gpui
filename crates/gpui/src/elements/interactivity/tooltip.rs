@@ -1,6 +1,6 @@
 use crate::{
-    AnyTooltip, AnyView, App, Bounds, DispatchPhase, EntityId, LongPressEvent, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
+    AnyTooltip, AnyView, App, Bounds, DispatchPhase, EntityId, LongPressEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -27,7 +27,10 @@ pub(in crate::elements) enum ActiveTooltip {
     },
 }
 
-fn clear_active_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>, window: &mut Window) {
+pub(in crate::elements) fn clear_active_tooltip(
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    window: &mut Window,
+) {
     match active_tooltip.borrow_mut().take() {
         None => {}
         Some(ActiveTooltip::WaitingForShow { .. }) => {}
@@ -56,6 +59,10 @@ pub(in crate::elements) fn set_tooltip_on_window(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     window: &mut Window,
 ) -> Option<TooltipId> {
+    if window.tooltips_suppressed() {
+        active_tooltip.borrow_mut().take();
+        return None;
+    }
     let tooltip = match active_tooltip.borrow().as_ref() {
         None => return None,
         Some(ActiveTooltip::WaitingForShow { .. }) => return None,
@@ -65,10 +72,14 @@ pub(in crate::elements) fn set_tooltip_on_window(
     Some(window.set_tooltip(tooltip))
 }
 
+pub(in crate::elements) type TooltipAnchorFn =
+    Rc<dyn Fn(&Window) -> Option<(Bounds<Pixels>, crate::Side, crate::Align)>>;
+
 pub(in crate::elements) fn register_tooltip_mouse_handlers(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     tooltip_id: Option<TooltipId>,
     build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    anchor: Option<TooltipAnchorFn>,
     check_is_hovered: Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Rc<Cell<bool>>,
@@ -81,12 +92,14 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
+        let anchor = anchor.clone();
         let check_is_hovered = check_is_hovered.clone();
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
         move |_: &MouseMoveEvent, phase, window, cx| {
             handle_tooltip_mouse_move(
                 &active_tooltip,
                 &build_tooltip,
+                anchor.as_ref(),
                 &check_is_hovered,
                 &check_is_hovered_during_prepaint,
                 tooltip_id,
@@ -101,7 +114,13 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
+        move |event: &MouseDownEvent, phase, window: &mut Window, _cx| {
+            // Grove: right-clicking anywhere immediately dismisses any active or pending
+            // tooltip in capture phase before context menus handle the press.
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Right {
+                clear_active_tooltip(&active_tooltip, window);
+                return;
+            }
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
                 clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
             }
@@ -111,6 +130,7 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
+        let anchor = anchor.clone();
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
         move |event: &LongPressEvent, phase, window, cx| {
             if !phase.bubble() {
@@ -122,6 +142,7 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
                     if show_tooltip(
                         &active_tooltip,
                         &build_tooltip,
+                        anchor.as_ref(),
                         &check_is_hovered_during_prepaint,
                         Some(long_press_tooltip_active.clone()),
                         window,
@@ -178,6 +199,7 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    anchor: Option<&TooltipAnchorFn>,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_id: Option<TooltipId>,
@@ -187,6 +209,11 @@ fn handle_tooltip_mouse_move(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if window.tooltips_suppressed() {
+        clear_active_tooltip(active_tooltip, window);
+        return;
+    }
+
     // Separates logic for what mutation should occur from applying it, to avoid overlapping
     // RefCell borrows.
     enum Action {
@@ -246,6 +273,7 @@ fn handle_tooltip_mouse_move(
             let delayed_show_task = window.spawn(cx, {
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
                 let build_tooltip = build_tooltip.clone();
+                let anchor = anchor.cloned();
                 let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
                 async move |cx| {
                     cx.background_executor().timer(show_delay).await;
@@ -253,13 +281,14 @@ fn handle_tooltip_mouse_move(
                         return;
                     };
                     cx.update(|window, cx| {
-                        if !check_is_hovered_during_prepaint(window) {
+                        if window.tooltips_suppressed() || !check_is_hovered_during_prepaint(window) {
                             active_tooltip.borrow_mut().take();
                             return;
                         }
                         show_tooltip(
                             &active_tooltip,
                             &build_tooltip,
+                            anchor.as_ref(),
                             &check_is_hovered_during_prepaint,
                             None,
                             window,
@@ -282,11 +311,17 @@ fn handle_tooltip_mouse_move(
 fn show_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    anchor: Option<&TooltipAnchorFn>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    if window.tooltips_suppressed() {
+        active_tooltip.borrow_mut().take();
+        return false;
+    }
+    let anchor_value = anchor.and_then(|f| f(window));
     let new_tooltip = build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
         let weak_active_tooltip = Rc::downgrade(active_tooltip);
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
@@ -294,7 +329,14 @@ fn show_tooltip(
             tooltip: AnyTooltip {
                 view,
                 mouse_position: window.mouse_position(),
+                anchor: anchor_value,
                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
+                    if window.tooltips_suppressed() {
+                        if let Some(active_tooltip) = weak_active_tooltip.upgrade() {
+                            clear_active_tooltip(&active_tooltip, window);
+                        }
+                        return false;
+                    }
                     if long_press_tooltip_active
                         .as_ref()
                         .is_some_and(|active| active.get())

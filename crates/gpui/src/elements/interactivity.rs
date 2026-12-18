@@ -10,7 +10,7 @@ use crate::{
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
     PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
     Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    geometry::PrecisePixels, point, px, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -794,6 +794,16 @@ impl Interactivity {
     /// The imperative API equivalent to [`StatefulInteractiveElement::tooltip_show_delay`].
     pub fn tooltip_show_delay(&mut self, delay: Duration) {
         self.tooltip_show_delay = Some(delay);
+    }
+
+    /// Grove: which side of this element its tooltip opens on (Patch 66).
+    pub fn tooltip_side(&mut self, side: crate::Side) {
+        self.tooltip_side = Some(side);
+    }
+
+    /// Grove: how this element's tooltip aligns along its side (Patch 66).
+    pub fn tooltip_align(&mut self, align: crate::Align) {
+        self.tooltip_align = Some(align);
     }
 
     /// Block the mouse from all interactions with elements behind this element's hitbox. Typically
@@ -1810,6 +1820,24 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self.interactivity().tooltip_show_delay(delay);
         self
     }
+
+    /// Grove: which side of this element its tooltip opens on (Patch 66).
+    fn tooltip_side(mut self, side: crate::Side) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().tooltip_side(side);
+        self
+    }
+
+    /// Grove: how this element's tooltip aligns along its side (Patch 66).
+    fn tooltip_align(mut self, align: crate::Align) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().tooltip_align(align);
+        self
+    }
 }
 
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -1968,6 +1996,8 @@ pub struct Interactivity {
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
+    pub(crate) tooltip_side: Option<crate::Side>,
+    pub(crate) tooltip_align: Option<crate::Align>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
@@ -2219,8 +2249,11 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
+                            let parent_hitbox = hitbox.as_ref().map(|h| h.id);
+                            let result = window.with_hitbox_parent(parent_hitbox, |window| {
+                                window.with_element_opacity(style.opacity, |window| {
+                                    f(&style, scroll_offset, hitbox, window, cx)
+                                })
                             });
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
@@ -2629,7 +2662,7 @@ impl Interactivity {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                let hovered = hitbox_id.is_hovered(window);
+                let hovered = hitbox_id.is_hovered_for_style(window);
                 if hovered != hover_state.borrow().element {
                     hover_state.borrow_mut().element = hovered;
                     cx.notify(current_view);
@@ -2646,7 +2679,7 @@ impl Interactivity {
                 let current_view = window.current_view();
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                    let group_hovered = group_hitbox_id.is_hovered(window);
+                    let group_hovered = group_hitbox_id.is_hovered_for_style(window);
                     let was_group_hovered = hover_state
                         .as_ref()
                         .is_some_and(|state| state.borrow().group);
@@ -2798,7 +2831,7 @@ impl Interactivity {
                     window.on_key_event({
                         let pending_keyboard_down = pending_keyboard_down.clone();
                         move |event: &KeyDownEvent, phase, window, _cx| {
-                            if phase.bubble() && !window.default_prevented() {
+                            if phase.bubble() && !window.default_prevented() && !event.is_held {
                                 let stroke = &event.keystroke;
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
@@ -2995,10 +3028,35 @@ impl Interactivity {
                         pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
                     }
                 });
+                let tooltip_anchor: Option<tooltip::TooltipAnchorFn> = {
+                    let source_bounds = element_state.tooltip_source_bounds.clone();
+                    let side = self.tooltip_side;
+                    let align = self.tooltip_align;
+                    if side.is_some() || align.is_some() {
+                        Some(Rc::new(move |_window: &Window| {
+                            let bounds = source_bounds.as_ref()?.get();
+                            Some((
+                                bounds,
+                                side.unwrap_or(crate::Side::Below),
+                                align.unwrap_or(crate::Align::Center),
+                            ))
+                        }))
+                    } else {
+                        let fallback_bounds = hitbox.bounds;
+                        Some(Rc::new(move |_window: &Window| {
+                            let bounds = source_bounds
+                                .as_ref()
+                                .map(|b| b.get())
+                                .unwrap_or(fallback_bounds);
+                            Some((bounds, crate::Side::Below, crate::Align::Center))
+                        }))
+                    }
+                };
                 register_tooltip_mouse_handlers(
                     &active_tooltip,
                     self.tooltip_id,
                     build_tooltip,
+                    tooltip_anchor,
                     check_is_hovered,
                     check_is_hovered_during_prepaint,
                     long_press_tooltip_active,
@@ -3087,10 +3145,10 @@ impl Interactivity {
             .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, window, cx));
 
         if let Some(group_hitbox) = group_hitbox {
-            let was_hovered = group_hitbox.is_hovered(window);
+            let was_hovered = group_hitbox.is_hovered_for_style(window);
             let current_view = window.current_view();
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                let hovered = group_hitbox.is_hovered(window);
+                let hovered = group_hitbox.is_hovered_for_style(window);
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
                     cx.notify(current_view);
                 }
@@ -3114,6 +3172,38 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
+            crate::elements::smooth_scroll::step(&scroll_offset, scroll_max, window);
+            if overflow.y == Overflow::Scroll {
+                let offset = scroll_offset.clone();
+                let hb = hitbox.clone();
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if crate::elements::smooth_scroll::auto_active() {
+                        crate::elements::smooth_scroll::stop_auto();
+                        cx.stop_propagation();
+                        cx.notify(current_view);
+                        return;
+                    }
+                    if e.button == MouseButton::Middle && hb.should_handle_scroll(window) {
+                        crate::elements::smooth_scroll::start_auto(&offset, e.position);
+                        cx.stop_propagation();
+                        cx.notify(current_view);
+                    }
+                });
+                let offset = scroll_offset.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && e.button == MouseButton::Middle
+                        && crate::elements::smooth_scroll::release_auto(&offset, e.position)
+                    {
+                        cx.stop_propagation();
+                        cx.notify(current_view);
+                    }
+                });
+            }
+            let scroll_offset_for_smooth = scroll_offset.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3160,6 +3250,31 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
+                        let target_x = (old_scroll_offset.x + PrecisePixels::from(delta_x))
+                            .clamp(-scroll_max.x, PrecisePixels::ZERO);
+                        let target_y = (old_scroll_offset.y + PrecisePixels::from(delta_y))
+                            .clamp(-scroll_max.y, PrecisePixels::ZERO);
+                        let effective_x = target_x - old_scroll_offset.x;
+                        let effective_y = target_y - old_scroll_offset.y;
+                        let gliding =
+                            crate::elements::smooth_scroll::is_gliding(&scroll_offset_for_smooth);
+                        if (delta_x.is_zero() && delta_y.is_zero())
+                            || (effective_x == PrecisePixels::ZERO
+                                && effective_y == PrecisePixels::ZERO
+                                && !gliding)
+                        {
+                            return;
+                        }
+                        drop(scroll_offset);
+                        crate::elements::smooth_scroll::push(
+                            &scroll_offset_for_smooth,
+                            point(delta_x, delta_y),
+                        );
+                        cx.notify(current_view);
+                        return;
+                    }
+                    crate::elements::smooth_scroll::cancel(&scroll_offset_for_smooth);
                     // A stationary axis may have a programmatic offset for the next layout.
                     if !delta_y.is_zero() {
                         scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
@@ -3227,7 +3342,7 @@ impl Interactivity {
                 let is_group_hovered = if let Some(group_hitbox_id) =
                     GroupHitboxes::get(&group_hover.group, window, cx)
                 {
-                    !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
+                    !window.last_input_was_touch() && group_hitbox_id.is_hovered_for_style(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
                         && element_state
@@ -3246,7 +3361,7 @@ impl Interactivity {
 
             if let Some(hover_style) = self.hover_style.as_ref() {
                 let is_hovered = if let Some(hitbox) = hitbox {
-                    !window.last_input_was_touch() && hitbox.is_hovered(window)
+                    !window.last_input_was_touch() && hitbox.is_hovered_for_style(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
                         && element_state
@@ -3461,6 +3576,13 @@ impl GroupHitbox {
         match self {
             Self::Static(id) => id.is_hovered(window),
             Self::Dynamic(cell) => cell.get().is_hovered(window),
+        }
+    }
+
+    fn is_hovered_for_style(&self, window: &Window) -> bool {
+        match self {
+            Self::Static(id) => id.is_hovered_for_style(window),
+            Self::Dynamic(cell) => cell.get().is_hovered_for_style(window),
         }
     }
 }
@@ -3870,6 +3992,27 @@ impl ScrollHandle {
     /// Get the maximum scroll offset.
     pub fn max_offset(&self) -> Point<Pixels> {
         self.0.borrow().max_offset.map(Pixels::from)
+    }
+
+    /// Grove: apply a wheel event to this scroll handle vertically (gliding for discrete
+    /// notches, 1:1 for precise touchpads, Patch 94). Returns `true` if it will move.
+    pub fn wheel(&self, event: &ScrollEvent, line_height: Pixels) -> bool {
+        let offset = self.0.borrow().offset.clone();
+        let delta = event.delta.pixel_delta(line_height);
+        if delta.y.is_zero() {
+            return false;
+        }
+        if !event.delta.precise() {
+            crate::elements::smooth_scroll::push(&offset, point(px(0.), delta.y));
+            return true;
+        }
+        crate::elements::smooth_scroll::cancel(&offset);
+        let max = self.0.borrow().max_offset.y;
+        let mut now = offset.borrow_mut();
+        let to = (now.y + PrecisePixels::from(delta.y)).clamp(-max, PrecisePixels::ZERO);
+        let moved = to != now.y;
+        now.y = to;
+        moved
     }
 
     pub(super) fn is_scrolled_to_end(&self) -> Option<bool> {

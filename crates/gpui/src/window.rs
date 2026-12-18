@@ -587,6 +587,8 @@ pub(crate) struct CursorStyleRequest {
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    /// Grove: ancestors of a blocking hitbox under the pointer, hovered for styles only (Patch 117).
+    pub(crate) through: SmallVec<[HitboxId; 4]>,
 }
 
 /// A type of window control area that corresponds to the platform window.
@@ -632,6 +634,15 @@ impl HitboxId {
         self.hit_test(window)
     }
 
+    /// Grove: whether this hitbox is hovered for hover/group-hover styles, including when an
+    /// ancestor of a blocking hitbox under the pointer (Patch 117).
+    pub fn is_hovered_for_style(self, window: &Window) -> bool {
+        if self.is_hovered(window) {
+            return true;
+        }
+        !window.last_input_was_keyboard() && window.mouse_hit_test.through.contains(&self)
+    }
+
     fn hit_test(self, window: &Window) -> bool {
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
@@ -664,6 +675,8 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
+    /// Grove: enclosing element hitbox at insertion time, for `HitTest::through` (Patch 117).
+    pub(crate) parent: Option<HitboxId>,
 }
 
 impl Hitbox {
@@ -685,6 +698,11 @@ impl Hitbox {
     /// container.
     pub fn is_hovered(&self, window: &Window) -> bool {
         self.id.is_hovered(window)
+    }
+
+    /// Grove: whether this hitbox is hovered for hover/group-hover styles (Patch 117).
+    pub fn is_hovered_for_style(&self, window: &Window) -> bool {
+        self.id.is_hovered_for_style(window)
     }
 
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
@@ -788,6 +806,30 @@ impl TooltipId {
 pub(crate) struct TooltipBounds {
     id: TooltipId,
     bounds: Bounds<Pixels>,
+}
+
+struct TooltipShown {
+    view: AnyView,
+    bounds: Bounds<Pixels>,
+    since: std::time::Instant,
+}
+
+struct ShownTooltip {
+    element: AnyElement,
+    bounds: Bounds<Pixels>,
+    opacity: f32,
+    scale: f32,
+}
+
+fn window_paint_shown_tooltip(window: &mut Window, tooltip: &mut ShownTooltip, cx: &mut App) {
+    let center = tooltip.bounds.center();
+    let opacity = tooltip.opacity;
+    let scale = tooltip.scale;
+    window.with_element_opacity(Some(opacity), |window| {
+        window.with_element_transform(scale, center, Point::default(), |window| {
+            tooltip.element.paint(window, cx);
+        });
+    });
 }
 
 #[derive(Clone)]
@@ -1119,19 +1161,44 @@ impl Frame {
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         let mut set_hover_hitbox_count = false;
+        let mut mouse_blocked = false;
+        let mut through_parent: Option<HitboxId> = None;
         let mut hit_test = HitTest::default();
         self.records.hitboxes_rev(|hitbox| {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            if let Some(target) = through_parent
+                && hitbox.id == target
+            {
+                if bounds.contains(&position)
+                    && !hit_test.ids[..hit_test.hover_hitbox_count].contains(&hitbox.id)
+                {
+                    hit_test.through.push(hitbox.id);
+                }
+                through_parent = hitbox.parent;
+                if mouse_blocked && through_parent.is_none() {
+                    return ControlFlow::Break(());
+                }
+            }
+            if mouse_blocked {
+                return ControlFlow::Continue(());
+            }
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
-                    && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
+                    && matches!(
+                        hitbox.behavior,
+                        HitboxBehavior::BlockMouseExceptScroll | HitboxBehavior::BlockMouse
+                    )
                 {
                     hit_test.hover_hitbox_count = hit_test.ids.len();
                     set_hover_hitbox_count = true;
+                    through_parent = hitbox.parent;
                 }
                 if hitbox.behavior == HitboxBehavior::BlockMouse {
-                    return ControlFlow::Break(());
+                    mouse_blocked = true;
+                    if through_parent.is_none() {
+                        return ControlFlow::Break(());
+                    }
                 }
             }
             ControlFlow::Continue(())
@@ -1317,10 +1384,14 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     freed_records: FreedRecords,
     next_hitbox_id: HitboxId,
+    /// Grove: active enclosing hitbox ids during prepaint for `HitTest::through` (Patch 117).
+    hitbox_stack: SmallVec<[HitboxId; 16]>,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
+    tooltip_shown: Option<TooltipShown>,
+    tooltip_leaving: Option<TooltipShown>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
@@ -2505,10 +2576,13 @@ impl Window {
             freed_records: FreedRecords::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
+            hitbox_stack: SmallVec::new(),
             native_views: Vec::new(),
             next_native_view_id: NativeViewId::FIRST,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            tooltip_shown: None,
+            tooltip_leaving: None,
             dirty_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
@@ -3038,6 +3112,7 @@ impl Window {
 
     /// Grove: hit-test window control areas (`Drag`, `Close`, etc.) at `at`, respecting topmost
     /// hitbox occlusion (Patches 7, 81b).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn window_control_area_at(&self, at: Point<Pixels>) -> Option<WindowControlArea> {
         let hit = self.rendered_frame.hit_test(at);
         let top = hit.ids.first()?;
@@ -4417,8 +4492,12 @@ impl Window {
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
-        } else if let Some(mut tooltip_element) = tooltip_element {
-            tooltip_element.paint(self, cx);
+        } else if let Some(mut tooltip) = tooltip_element {
+            if tooltip.opacity < 0.999 || (tooltip.scale - 1.).abs() > 1e-4 {
+                window_paint_shown_tooltip(self, &mut tooltip, cx);
+            } else {
+                tooltip.element.paint(self, cx);
+            }
         }
         self.paint_deferred_draws(
             overlay_deferred_start..self.rendered_frame.active_deferred_draws.len(),
@@ -4468,47 +4547,91 @@ impl Window {
         }
     }
 
-    fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
+    fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<ShownTooltip> {
+        if self.tooltips_suppressed() {
+            for tooltip_request in self.rendered_frame.records.tooltip_requests_rev() {
+                let _ = (tooltip_request.tooltip.check_visible_and_update)(
+                    Bounds::default(),
+                    self,
+                    cx,
+                );
+            }
+            self.tooltip_shown = None;
+            self.tooltip_leaving = None;
+            return None;
+        }
+        let floats = crate::Floats::of(cx);
+        let motion = floats.tooltip_motion;
+        let now = crate::clock_now();
         let requests = self.rendered_frame.records.tooltip_requests_rev();
         for tooltip_request in requests {
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
-            let mut tooltip_bounds =
-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
-            let window_bounds = Bounds {
-                origin: Point::default(),
-                size: self.viewport_size(),
+            let tooltip_bounds = if let Some((target, side, align)) = tooltip_request.tooltip.anchor
+            {
+                let limits = crate::float_limits(self, cx);
+                let placed = crate::place_float(
+                    target,
+                    tooltip_size,
+                    side,
+                    align,
+                    floats.tooltip_gap,
+                    limits,
+                    floats.margin,
+                );
+                Bounds::new(
+                    point(placed.origin.x.round(), placed.origin.y.round()),
+                    placed.size,
+                )
+            } else if motion.is_some() {
+                let target = Bounds::new(mouse_position, size(px(0.), px(20.)));
+                let limits = crate::float_limits(self, cx);
+                let placed = crate::place_float(
+                    target,
+                    tooltip_size,
+                    crate::Side::Below,
+                    crate::Align::Start,
+                    floats.tooltip_gap,
+                    limits,
+                    floats.margin,
+                );
+                Bounds::new(
+                    point(placed.origin.x.round(), placed.origin.y.round()),
+                    placed.size,
+                )
+            } else {
+                let mut bounds = Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
+                let window_bounds = Bounds {
+                    origin: Point::default(),
+                    size: self.viewport_size(),
+                };
+                if bounds.right() > window_bounds.right() {
+                    let new_x = mouse_position.x - bounds.size.width - px(1.);
+                    if new_x >= Pixels::ZERO {
+                        bounds.origin.x = new_x;
+                    } else {
+                        bounds.origin.x = cmp::max(
+                            Pixels::ZERO,
+                            bounds.origin.x - bounds.right() - window_bounds.right(),
+                        );
+                    }
+                }
+                if bounds.bottom() > window_bounds.bottom() {
+                    let new_y = mouse_position.y - bounds.size.height - px(1.);
+                    if new_y >= Pixels::ZERO {
+                        bounds.origin.y = new_y;
+                    } else {
+                        bounds.origin.y = cmp::max(
+                            Pixels::ZERO,
+                            bounds.origin.y - bounds.bottom() - window_bounds.bottom(),
+                        );
+                    }
+                }
+                bounds
             };
 
-            if tooltip_bounds.right() > window_bounds.right() {
-                let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
-                if new_x >= Pixels::ZERO {
-                    tooltip_bounds.origin.x = new_x;
-                } else {
-                    tooltip_bounds.origin.x = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
-                    );
-                }
-            }
-
-            if tooltip_bounds.bottom() > window_bounds.bottom() {
-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
-                if new_y >= Pixels::ZERO {
-                    tooltip_bounds.origin.y = new_y;
-                } else {
-                    tooltip_bounds.origin.y = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
-                    );
-                }
-            }
-
-            // It's possible for an element to have an active tooltip while not being painted (e.g.
-            // via the `visible_on_hover` method). Since mouse listeners are not active in this
-            // case, instead update the tooltip's visibility here.
             let is_visible =
                 (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
             if !is_visible {
@@ -4523,9 +4646,60 @@ impl Window {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
             });
-            return Some(element);
+            let view = tooltip_request.tooltip.view.clone();
+            let since = match self.tooltip_shown.as_ref() {
+                Some(shown) if shown.view.entity_id() == view.entity_id() => shown.since,
+                _ => now,
+            };
+            self.tooltip_shown = Some(TooltipShown {
+                view,
+                bounds: tooltip_bounds,
+                since,
+            });
+            self.tooltip_leaving = None;
+            let (opacity, scale) = match motion {
+                Some(m) => {
+                    let (opacity, scale, done) = m.entering(now.saturating_duration_since(since));
+                    if !done {
+                        self.on_next_frame(|window, _| window.refresh());
+                    }
+                    (opacity, scale)
+                }
+                None => (1., 1.),
+            };
+            return Some(ShownTooltip {
+                element,
+                bounds: tooltip_bounds,
+                opacity,
+                scale,
+            });
         }
-        None
+        if let Some(shown) = self.tooltip_shown.take()
+            && motion.is_some()
+        {
+            self.tooltip_leaving = Some(TooltipShown {
+                since: now,
+                ..shown
+            });
+        }
+        let m = motion?;
+        let leaving = self.tooltip_leaving.as_ref()?;
+        let (opacity, done) = m.leaving(now.saturating_duration_since(leaving.since));
+        if done {
+            self.tooltip_leaving = None;
+            return None;
+        }
+        let (view, bounds) = (leaving.view.clone(), leaving.bounds);
+        let mut element = view.into_any_element();
+        element.layout_as_root(AvailableSpace::min_size(), self, cx);
+        self.with_absolute_element_offset(bounds.origin, |window| element.prepaint(window, cx));
+        self.on_next_frame(|window, _| window.refresh());
+        Some(ShownTooltip {
+            element,
+            bounds,
+            opacity,
+            scale: 1.,
+        })
     }
 
     fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
@@ -6387,6 +6561,7 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            parent: self.hitbox_stack.last().copied(),
         };
         self.rendered_frame
             .records
@@ -6394,6 +6569,21 @@ impl Window {
             .hitboxes
             .push(hitbox.clone());
         hitbox
+    }
+
+    pub(crate) fn with_hitbox_parent<R>(
+        &mut self,
+        parent: Option<HitboxId>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if let Some(id) = parent {
+            self.hitbox_stack.push(id);
+            let result = f(self);
+            self.hitbox_stack.pop();
+            result
+        } else {
+            f(self)
+        }
     }
 
     /// Registers an existing hitbox as a control area of the platform window.

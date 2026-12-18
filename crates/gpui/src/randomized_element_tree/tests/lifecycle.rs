@@ -237,6 +237,7 @@ impl Render for Retry {
                             window.set_tooltip(crate::AnyTooltip {
                                 view: cx.new(|_| ControlPreview).into(),
                                 mouse_position: point(px(80.), px(0.)),
+                                anchor: None,
                                 check_visible_and_update: Rc::new(|_, _, _| true),
                             });
                             window.insert_hitbox(

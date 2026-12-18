@@ -309,8 +309,9 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
-        if (!self.interactivity.click_listeners.is_empty()
-            || !self.interactivity.aux_click_listeners.is_empty())
+        if window.text_selection.is_in_scope()
+            && (!self.interactivity.click_listeners.is_empty()
+                || !self.interactivity.aux_click_listeners.is_empty())
             && let Some(hitbox) = hitbox.clone()
         {
             window.on_mouse_event(move |_: &crate::MouseDownEvent, phase, window, _| {

@@ -62,6 +62,11 @@ impl TextSelectionWindowState {
     pub(crate) fn press_on_control(&mut self) {
         self.on_control = true;
     }
+
+    /// Whether the element currently being painted is inside an active `SelectScope`.
+    pub(crate) fn is_in_scope(&self) -> bool {
+        self.open.last().and_then(|s| s.as_ref()).is_some()
+    }
 }
 
 pub(crate) fn in_open<R>(

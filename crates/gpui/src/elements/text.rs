@@ -1400,6 +1400,7 @@ pub struct InteractiveText {
     text: StyledText,
     click_listener:
         Option<Box<dyn Fn(&[Range<usize>], InteractiveTextClickEvent, &mut Window, &mut App)>>,
+    secondary_click_listener: Option<Box<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App)>>,
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
     tooltip_id: Option<TooltipId>,
@@ -1415,8 +1416,10 @@ struct InteractiveTextClickEvent {
 #[derive(Default)]
 pub struct InteractiveTextState {
     mouse_down_index: Rc<Cell<Option<usize>>>,
+    secondary_down_index: Rc<Cell<Option<usize>>>,
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_range: Rc<Cell<Option<(usize, usize)>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
 }
 
@@ -1428,6 +1431,7 @@ impl InteractiveText {
             element_id: id.into(),
             text,
             click_listener: None,
+            secondary_click_listener: None,
             hover_listener: None,
             tooltip_builder: None,
             tooltip_id: None,
@@ -1451,6 +1455,16 @@ impl InteractiveText {
             }
         }));
         self.clickable_ranges = ranges;
+        self
+    }
+
+    /// Grove: called when the user right-clicks on one of the clickable ranges set by
+    /// [`Self::on_click`], passing the range index and click position (Patch 71).
+    pub fn on_secondary_click(
+        mut self,
+        listener: impl Fn(usize, Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.secondary_click_listener = Some(Box::new(listener));
         self
     }
 
@@ -1546,10 +1560,69 @@ impl Element for InteractiveText {
     ) {
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
+        let tip_ranges: Rc<Vec<Range<usize>>> = Rc::new(self.clickable_ranges.clone());
         window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
                 let interactive_state = interactive_state.get_or_insert_default();
+                if let Some(secondary_listener) = self.secondary_click_listener.take() {
+                    let ranges = tip_ranges.clone();
+                    let hitbox_down = hitbox.clone();
+                    let layout_down = text_layout.clone();
+                    let down_ix = interactive_state.secondary_down_index.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Right
+                            && hitbox_down.is_hovered(window)
+                            && let Ok(index) = layout_down.index_for_position(event.position)
+                            && ranges.iter().any(|r| r.contains(&index))
+                        {
+                            cx.stop_propagation();
+                            down_ix.set(Some(index));
+                            window.refresh();
+                        }
+                    });
+                    let ranges = tip_ranges.clone();
+                    let hitbox_up = hitbox.clone();
+                    let layout_up = text_layout.clone();
+                    let down_ix = interactive_state.secondary_down_index.clone();
+                    let mut captured_down = None;
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if event.button != MouseButton::Right {
+                            return;
+                        }
+                        match phase {
+                            DispatchPhase::Capture => {
+                                captured_down = down_ix.take();
+                                if captured_down.is_some() {
+                                    window.refresh();
+                                }
+                            }
+                            DispatchPhase::Bubble => {
+                                if let Some(mouse_down_index) = captured_down.take()
+                                    && hitbox_up.is_hovered(window)
+                                    && let Ok(mouse_up_index) =
+                                        layout_up.index_for_position(event.position)
+                                {
+                                    for (range_ix, range) in ranges.iter().enumerate() {
+                                        if range.contains(&mouse_down_index)
+                                            && range.contains(&mouse_up_index)
+                                        {
+                                            cx.stop_propagation();
+                                            secondary_listener(
+                                                range_ix,
+                                                event.position,
+                                                window,
+                                                cx,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1642,14 +1715,50 @@ impl Element for InteractiveText {
 
                 if let Some(tooltip_builder) = self.tooltip_builder.clone() {
                     let active_tooltip = interactive_state.active_tooltip.clone();
+                    let shown_for = interactive_state.tooltip_range.clone();
+                    let over = {
+                        let (text_layout, ranges, shown_for, active) = (
+                            text_layout.clone(),
+                            tip_ranges.clone(),
+                            shown_for.clone(),
+                            active_tooltip.clone(),
+                        );
+                        move |window: &Window| -> bool {
+                            let ix = text_layout.index_for_position(window.mouse_position()).ok();
+                            if ranges.is_empty() {
+                                return ix.is_some();
+                            }
+                            let range = ix
+                                .and_then(|ix| ranges.iter().find(|r| r.contains(&ix)))
+                                .map(|r| (r.start, r.end));
+                            let shows = active.try_borrow().is_ok_and(|a| {
+                                matches!(
+                                    a.as_ref(),
+                                    Some(
+                                        ActiveTooltip::Visible { .. }
+                                            | ActiveTooltip::WaitingForHide { .. }
+                                    )
+                                )
+                            });
+                            range.is_some()
+                                && (!shows || shown_for.get().is_none_or(|s| Some(s) == range))
+                        }
+                    };
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
                         let text_layout = text_layout.clone();
+                        let ranges = tip_ranges.clone();
+                        let shown_for = shown_for.clone();
                         move |window: &mut Window, cx: &mut App| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .ok()
-                                .and_then(|position| tooltip_builder(position, window, cx))
+                            let position =
+                                text_layout.index_for_position(window.mouse_position()).ok()?;
+                            shown_for.set(
+                                ranges
+                                    .iter()
+                                    .find(|r| r.contains(&position))
+                                    .map(|r| (r.start, r.end)),
+                            );
+                            tooltip_builder(position, window, cx)
                                 .map(|view| (view, tooltip_is_hoverable))
                         }
                     });
@@ -1657,12 +1766,10 @@ impl Element for InteractiveText {
                     // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
                         let source_bounds = hitbox.bounds;
-                        let text_layout = text_layout.clone();
+                        let over = over.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
+                            over(window)
                                 && source_bounds.contains(&window.mouse_position())
                                 && pending_mouse_down.get().is_none()
                         }
@@ -1670,21 +1777,55 @@ impl Element for InteractiveText {
 
                     let check_is_hovered = Rc::new({
                         let hitbox = hitbox.clone();
-                        let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
+                            over(window)
                                 && hitbox.is_hovered(window)
                                 && pending_mouse_down.get().is_none()
                         }
                     });
 
+                    if !tip_ranges.is_empty() {
+                        let (active, shown_for, text_layout, ranges) = (
+                            active_tooltip.clone(),
+                            interactive_state.tooltip_range.clone(),
+                            text_layout.clone(),
+                            tip_ranges.clone(),
+                        );
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let Some(shown) = shown_for.get() else {
+                                return;
+                            };
+                            let range = text_layout
+                                .index_for_position(event.position)
+                                .ok()
+                                .and_then(|ix| ranges.iter().find(|r| r.contains(&ix)))
+                                .map(|r| (r.start, r.end));
+                            let shows = active.try_borrow().is_ok_and(|a| {
+                                matches!(
+                                    a.as_ref(),
+                                    Some(
+                                        ActiveTooltip::Visible { .. }
+                                            | ActiveTooltip::WaitingForHide { .. }
+                                    )
+                                )
+                            });
+                            if shows && range.is_some_and(|r| r != shown) {
+                                crate::elements::interactivity::tooltip::clear_active_tooltip(
+                                    &active, window,
+                                );
+                            }
+                        });
+                    }
+
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
                         build_tooltip,
+                        None,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
                         interactive_state.long_press_tooltip_active.clone(),
