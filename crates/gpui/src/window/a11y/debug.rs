@@ -98,6 +98,81 @@ impl A11yDebug {
         self.last_node_info = node_info.clone();
     }
 
+    /// Grove: the last tree update as plain nodes, for the UI lab (Patches 103, 111).
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_nodes(
+        &self,
+        focusable: &FxHashMap<NodeId, crate::FocusId>,
+    ) -> Vec<crate::LabNode> {
+        let Some(update) = self.last_tree_update.as_ref() else {
+            return Vec::new();
+        };
+        let scale = f64::from(self.last_frame.as_ref().map_or(1., |frame| frame.scale_factor));
+        let focused = self.last_active_descendant.or(self.last_gpui_focus);
+        let at: FxHashMap<NodeId, usize> = update
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
+        let mut order = Vec::with_capacity(update.nodes.len());
+        let mut seen = vec![false; update.nodes.len()];
+        let mut stack: Vec<NodeId> = update
+            .tree
+            .as_ref()
+            .map(|tree| tree.root)
+            .into_iter()
+            .collect();
+        while let Some(id) = stack.pop() {
+            let Some(&i) = at.get(&id) else { continue };
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            order.push(i);
+            stack.extend(update.nodes[i].1.children().iter().rev().copied());
+        }
+        order.extend((0..update.nodes.len()).filter(|&i| !seen[i]));
+        let logical = |v: f64| crate::px((v / scale) as f32);
+        order
+            .into_iter()
+            .map(|i| {
+                let (id, node) = &update.nodes[i];
+                let mut next_action = 0u8;
+                let actions = std::iter::from_fn(move || {
+                    let action = Action::n(next_action)?;
+                    next_action += 1;
+                    Some(action)
+                })
+                .filter(|action| node.supports_action(*action))
+                .collect();
+                crate::LabNode {
+                    id: id.0,
+                    role: node.role(),
+                    name: node.label().map(str::to_string),
+                    value: node.value().map(str::to_string),
+                    description: node.description().map(str::to_string),
+                    focused: Some(*id) == focused,
+                    focusable: focusable.contains_key(id),
+                    selected: node.is_selected(),
+                    expanded: node.is_expanded(),
+                    toggled: node.toggled(),
+                    disabled: node.is_disabled(),
+                    hidden: node.is_hidden(),
+                    modal: node.is_modal(),
+                    actions,
+                    level: node.level(),
+                    children: node.children().iter().map(|child| child.0).collect(),
+                    bounds: node.bounds().map(|r| {
+                        crate::Bounds::from_corners(
+                            crate::point(logical(r.x0), logical(r.y0)),
+                            crate::point(logical(r.x1), logical(r.y1)),
+                        )
+                    }),
+                }
+            })
+            .collect()
+    }
+
     /// Serialize the last tree update to a readable JSON string. Node ids are
     /// replaced with short ephemeral ids (`a`, `b`, ..., `z`, `aa`, ...).
     pub(crate) fn to_json(&self) -> Option<String> {

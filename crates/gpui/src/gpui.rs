@@ -56,6 +56,8 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
+#[cfg(feature = "lab")]
+mod lab;
 mod path;
 mod platform;
 mod platform_scheduler;
@@ -245,6 +247,8 @@ pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,
     KeyContext, Keymap, KeymapVersion,
 };
+#[cfg(feature = "lab")]
+pub use lab::{LabBox, LabFont, LabLine, LabNode, LabPrompt};
 pub use path::{
     FillOptions, FillRule, LineCap, LineJoin, Path, PathBuilder, PathCurve, PathStyle, PathTile,
     StrokeOptions, Transform,

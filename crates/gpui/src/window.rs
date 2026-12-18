@@ -1446,6 +1446,10 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
+    #[cfg(feature = "lab")]
+    pub(crate) lab: Option<crate::lab::LabRecorder>,
+    #[cfg(feature = "lab")]
+    lab_held: RefCell<Option<Vec<&'static str>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2636,6 +2640,10 @@ impl Window {
                 accessibility_force_disabled,
                 initial_window_title,
             ),
+            #[cfg(feature = "lab")]
+            lab: None,
+            #[cfg(feature = "lab")]
+            lab_held: RefCell::new(None),
         })
     }
 
@@ -2923,6 +2931,10 @@ impl Window {
 
     /// Start an interactive window resize operation if this window is resizable.
     pub fn start_window_resize(&self, edge: ResizeEdge) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("start_window_resize") {
+            return;
+        }
         if self.is_resizable {
             self.platform_window.start_window_resize(edge);
         }
@@ -3535,12 +3547,20 @@ impl Window {
 
     /// Toggle zoom on the window.
     pub fn zoom_window(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("zoom_window") {
+            return;
+        }
         self.platform_window.zoom();
     }
 
     /// Opens the native window menu at a position relative to the client area on Windows,
     /// Wayland and X11.
     pub fn show_window_menu(&self, position: Point<Pixels>) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("show_window_menu") {
+            return;
+        }
         self.platform_window.show_window_menu(position)
     }
 
@@ -3548,6 +3568,10 @@ impl Window {
     ///
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("start_window_move") {
+            return;
+        }
         self.platform_window.start_window_move()
     }
 
@@ -3670,6 +3694,10 @@ impl Window {
     /// Show the platform character palette.
     #[cfg(target_os = "macos")]
     pub fn show_character_palette(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("show_character_palette") {
+            return;
+        }
         self.platform_window.show_character_palette();
     }
 
@@ -4131,7 +4159,17 @@ impl Window {
             self.rendered_frame.inspector_hitboxes.clear();
         }
 
-        let full_refresh = self.refreshing || cx.mode.skip_drawing();
+        #[cfg(feature = "lab")]
+        let lab_active = self.lab.is_some();
+        #[cfg(not(feature = "lab"))]
+        let lab_active = false;
+        let full_refresh = self.refreshing || lab_active || cx.mode.skip_drawing();
+        #[cfg(feature = "lab")]
+        if let Some(lab) = self.lab.as_mut() {
+            lab.boxes.clear();
+            lab.stack.clear();
+            lab.lines.clear();
+        }
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
         self.freed_records.clear();
@@ -4519,12 +4557,23 @@ impl Window {
                 paint: self.window_profiler.now().duration_since(paint_start),
             });
 
+        #[cfg(feature = "lab")]
+        if let Some(lab) = self.lab.as_mut() {
+            lab.done = std::mem::take(&mut lab.boxes);
+            lab.lines_done = std::mem::take(&mut lab.lines);
+        }
+
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();
+        let a11y_platform_start = self.a11y.platform_asked();
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
+        let a11y_platform_end = self.a11y.platform_asked();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        let should_send_a11y_update = a11y_active_start_of_frame
+            && a11y_active_end_of_frame
+            && a11y_platform_start
+            && a11y_platform_end;
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -7954,21 +8003,37 @@ impl Window {
 
     /// Focus the current window and bring it to the foreground at the platform level.
     pub fn activate_window(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("activate_window") {
+            return;
+        }
         self.platform_window.activate();
     }
 
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("request_attention") {
+            return;
+        }
         self.platform_window.request_attention();
     }
 
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("minimize_window") {
+            return;
+        }
         self.platform_window.minimize();
     }
 
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("toggle_fullscreen") {
+            return;
+        }
         self.platform_window.toggle_fullscreen();
     }
 
@@ -8018,12 +8083,27 @@ impl Window {
             .collect::<Vec<_>>();
 
         let receiver = match &prompt_builder {
-            PromptBuilder::Default => self
-                .platform_window
-                .prompt(level, message, detail, &answers)
-                .unwrap_or_else(|| {
-                    self.build_custom_prompt(&prompt_builder, level, message, detail, &answers, cx)
-                }),
+            PromptBuilder::Default => {
+                #[cfg(feature = "lab")]
+                let lab_rx = cx.lab_message(level, message, detail, &answers);
+                #[cfg(not(feature = "lab"))]
+                let lab_rx: Option<oneshot::Receiver<usize>> = None;
+                lab_rx
+                    .or_else(|| {
+                        self.platform_window
+                            .prompt(level, message, detail, &answers)
+                    })
+                    .unwrap_or_else(|| {
+                        self.build_custom_prompt(
+                            &prompt_builder,
+                            level,
+                            message,
+                            detail,
+                            &answers,
+                            cx,
+                        )
+                    })
+            }
             PromptBuilder::Custom(_) => {
                 self.build_custom_prompt(&prompt_builder, level, message, detail, &answers, cx)
             }
@@ -8306,7 +8386,116 @@ impl Window {
     /// Request the OS to play an alert sound. On some platforms this is associated
     /// with the window, for others it's just a simple global function call.
     pub fn play_system_bell(&self) {
+        #[cfg(feature = "lab")]
+        if self.lab_holds("play_system_bell") {
+            return;
+        }
         self.platform_window.play_system_bell()
+    }
+
+    /// Grove: whether the UI lab box/line recorder is active on this window.
+    pub fn recording_lab(&self) -> bool {
+        #[cfg(feature = "lab")]
+        {
+            self.lab.is_some()
+        }
+        #[cfg(not(feature = "lab"))]
+        {
+            false
+        }
+    }
+
+    /// Grove: enable or disable UI lab box and line recording from the next frame on (Patch 52).
+    #[cfg(feature = "lab")]
+    pub fn lab_record(&mut self, on: bool) {
+        self.lab = on.then(crate::lab::LabRecorder::default);
+    }
+
+    /// Grove: boxes recorded on the last completed frame, parents before children (Patch 52).
+    #[cfg(feature = "lab")]
+    pub fn lab_boxes(&self) -> &[crate::LabBox] {
+        self.lab.as_ref().map_or(&[], |lab| &lab.done)
+    }
+
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_text_shaped(
+        &mut self,
+        spacing: &[(usize, f32)],
+        rows: Vec<f32>,
+        kept: Option<f32>,
+    ) {
+        if let Some(lab) = self.lab.as_mut()
+            && let Some(&index) = lab.stack.last()
+        {
+            lab.boxes[index].letter_spacing = spacing.to_vec();
+            lab.boxes[index].rows = rows;
+            lab.boxes[index].kept_width = kept;
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_name_line(&mut self, before: usize, text: &SharedString) {
+        if let Some(lab) = self.lab.as_mut()
+            && lab.lines.len() > before
+            && let Some(line) = lab.lines.last_mut()
+        {
+            line.text = Some(text.clone());
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_line_count(&self) -> usize {
+        self.lab.as_ref().map_or(0, |lab| lab.lines.len())
+    }
+
+    /// Grove: painted text lines recorded on the last completed frame (Patch 52).
+    #[cfg(feature = "lab")]
+    pub fn lab_lines(&self) -> &[crate::LabLine] {
+        self.lab.as_ref().map_or(&[], |lab| &lab.lines_done)
+    }
+
+    /// Grove: the last completed frame's scene (Patch 52).
+    #[cfg(feature = "lab")]
+    pub fn lab_scene(&self) -> &Scene {
+        &self.rendered_frame.scene
+    }
+
+    /// Grove: force accessibility tree construction each frame for lab readback without
+    /// sending updates to the platform unless a screen reader requested it (Patch 103).
+    #[cfg(feature = "lab")]
+    pub fn lab_a11y(&mut self, on: bool) {
+        self.a11y.lab_forced = on;
+        self.refresh();
+    }
+
+    /// Grove: read back the last built accessibility tree as plain `LabNode`s (Patches 103, 111).
+    #[cfg(feature = "lab")]
+    pub fn lab_a11y_nodes(&self) -> Vec<crate::LabNode> {
+        self.a11y.lab_nodes()
+    }
+
+    /// Grove: contain window side-effects (activation, fullscreen, minimize, resize, system
+    /// menu, bell) for headless runs (Patch 103).
+    #[cfg(feature = "lab")]
+    pub fn lab_contain(&self, on: bool) {
+        *self.lab_held.borrow_mut() = on.then(Vec::new);
+    }
+
+    /// Grove: list of window side-effects held back since `lab_contain(true)`.
+    #[cfg(feature = "lab")]
+    pub fn lab_held(&self) -> Vec<&'static str> {
+        self.lab_held.borrow().clone().unwrap_or_default()
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_holds(&self, what: &'static str) -> bool {
+        match self.lab_held.borrow_mut().as_mut() {
+            Some(held) => {
+                held.push(what);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Returns whether accessibility support is enabled for this window.

@@ -1094,6 +1094,8 @@ pub struct App {
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     pub(crate) text_stroke_firmness: Rc<Cell<f32>>,
     pub(crate) active_text_selection: std::rc::Weak<RefCell<crate::text_selection::Scope>>,
+    #[cfg(feature = "lab")]
+    lab_stand_ins: RefCell<Option<crate::lab::LabStandIns>>,
 
     window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
@@ -1157,6 +1159,8 @@ impl App {
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 text_stroke_firmness: Rc::new(Cell::new(0.0)),
                 active_text_selection: std::rc::Weak::new(),
+                #[cfg(feature = "lab")]
+                lab_stand_ins: RefCell::new(None),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
@@ -1870,6 +1874,9 @@ impl App {
 
     /// Instructs the platform to activate the application by bringing it to the foreground.
     pub fn activate(&self, ignoring_other_apps: bool) {
+        if self.lab_holds_back("activate", "") {
+            return;
+        }
         self.platform.activate(ignoring_other_apps);
     }
 
@@ -2132,6 +2139,10 @@ impl App {
 
     /// Reads data from the platform clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        #[cfg(feature = "lab")]
+        if let Some(stand_ins) = self.lab_stand_ins.borrow().as_ref() {
+            return stand_ins.clipboard.clone();
+        }
         self.platform.read_from_clipboard()
     }
 
@@ -2186,7 +2197,107 @@ impl App {
 
     /// Writes data to the platform clipboard.
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
+        #[cfg(feature = "lab")]
+        if let Some(stand_ins) = self.lab_stand_ins.borrow_mut().as_mut() {
+            stand_ins.clipboard = Some(item);
+            return;
+        }
         self.platform.write_to_clipboard(item)
+    }
+
+    /// Grove: enable or disable in-memory clipboard and dialog stand-ins for headless runs (Patch 103).
+    #[cfg(feature = "lab")]
+    pub fn lab_stand_ins(&self, on: bool) {
+        *self.lab_stand_ins.borrow_mut() = on.then(Default::default);
+    }
+
+    /// Grove: whether headless platform stand-ins are currently active (Patch 103).
+    #[cfg(feature = "lab")]
+    pub fn lab_stand_ins_on(&self) -> bool {
+        self.lab_stand_ins.borrow().is_some()
+    }
+
+    /// Grove: queue the next open-paths dialog answer while stand-ins are on.
+    #[cfg(feature = "lab")]
+    pub fn lab_answer_paths(&self, answer: Option<Vec<PathBuf>>) {
+        if let Some(stand_ins) = self.lab_stand_ins.borrow_mut().as_mut() {
+            stand_ins.paths.push_back(answer);
+        }
+    }
+
+    /// Grove: queue the next save-path dialog answer while stand-ins are on.
+    #[cfg(feature = "lab")]
+    pub fn lab_answer_new_path(&self, answer: Option<PathBuf>) {
+        if let Some(stand_ins) = self.lab_stand_ins.borrow_mut().as_mut() {
+            stand_ins.new_paths.push_back(answer);
+        }
+    }
+
+    /// Grove: queue the next native message box answer while stand-ins are on.
+    #[cfg(feature = "lab")]
+    pub fn lab_answer_message(&self, answer: Option<usize>) {
+        if let Some(stand_ins) = self.lab_stand_ins.borrow_mut().as_mut() {
+            stand_ins.messages.push_back(answer);
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_message(
+        &self,
+        level: crate::PromptLevel,
+        message: &str,
+        detail: Option<&str>,
+        answers: &[crate::PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        let mut stand_ins = self.lab_stand_ins.borrow_mut();
+        let stand_ins = stand_ins.as_mut()?;
+        stand_ins.asked.push(crate::LabPrompt::Message {
+            level: format!("{level:?}"),
+            message: message.to_string(),
+            detail: detail.map(str::to_string),
+            answers: answers.iter().map(|a| a.label().to_string()).collect(),
+        });
+        let (tx, rx) = oneshot::channel();
+        if let Some(i) = stand_ins
+            .messages
+            .pop_front()
+            .flatten()
+            .filter(|&i| i < answers.len())
+        {
+            let _ = tx.send(i);
+        }
+        Some(rx)
+    }
+
+    /// Grove: record and hold back an external side-effect when headless stand-ins are on (Patch 103).
+    #[cfg(feature = "lab")]
+    pub fn lab_holds_back(&self, what: &str, detail: &str) -> bool {
+        match self.lab_stand_ins.borrow_mut().as_mut() {
+            Some(stand_ins) => {
+                stand_ins.asked.push(crate::LabPrompt::Held {
+                    what: what.to_string(),
+                    detail: detail.to_string(),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Grove: always `false` when the `lab` feature is not compiled in (Patch 103).
+    #[cfg(not(feature = "lab"))]
+    pub fn lab_holds_back(&self, _what: &str, _detail: &str) -> bool {
+        false
+    }
+
+    /// Grove: prompts and side-effects captured since `lab_stand_ins(true)` was enabled.
+    #[cfg(feature = "lab")]
+    pub fn lab_prompts(&self) -> Vec<crate::LabPrompt> {
+        self.lab_stand_ins
+            .borrow()
+            .as_ref()
+            .map(|stand_ins| stand_ins.asked.clone())
+            .unwrap_or_default()
     }
 
     /// Reads data from the primary selection buffer.
@@ -2234,6 +2345,9 @@ impl App {
         username: &str,
         password: &[u8],
     ) -> Task<Result<()>> {
+        if self.lab_holds_back("write_credentials", key) {
+            return Task::ready(Ok(()));
+        }
         self.platform.write_credentials(key, username, password)
     }
 
@@ -2258,16 +2372,25 @@ impl App {
 
     /// Reads credentials using the key supplied to [`Self::write_credentials`].
     pub fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        if self.lab_holds_back("read_credentials", key) {
+            return Task::ready(Ok(None));
+        }
         self.platform.read_credentials(key)
     }
 
     /// Deletes credentials using the key supplied to [`Self::write_credentials`].
     pub fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        if self.lab_holds_back("delete_credentials", key) {
+            return Task::ready(Ok(()));
+        }
         self.platform.delete_credentials(key)
     }
 
     /// Directs the platform's default browser to open the given URL.
     pub fn open_url(&self, url: &str) {
+        if self.lab_holds_back("open_url", url) {
+            return;
+        }
         self.platform.open_url(url);
     }
 
@@ -2364,6 +2487,18 @@ impl App {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        #[cfg(feature = "lab")]
+        if let Some(stand_ins) = self.lab_stand_ins.borrow_mut().as_mut() {
+            stand_ins.asked.push(crate::LabPrompt::Paths {
+                files: options.files,
+                directories: options.directories,
+                multiple: options.multiple,
+            });
+            let answer = stand_ins.paths.pop_front().flatten();
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(answer));
+            return rx;
+        }
         self.platform.prompt_for_paths(options)
     }
 
@@ -2378,16 +2513,33 @@ impl App {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        #[cfg(feature = "lab")]
+        if let Some(stand_ins) = self.lab_stand_ins.borrow_mut().as_mut() {
+            stand_ins.asked.push(crate::LabPrompt::NewPath {
+                directory: directory.to_path_buf(),
+                suggested_name: suggested_name.map(str::to_string),
+            });
+            let answer = stand_ins.new_paths.pop_front().flatten();
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(answer));
+            return rx;
+        }
         self.platform.prompt_for_new_path(directory, suggested_name)
     }
 
     /// Reveals the specified path at the platform level, such as in Finder on macOS.
     pub fn reveal_path(&self, path: &Path) {
+        if self.lab_holds_back("reveal_path", &path.display().to_string()) {
+            return;
+        }
         self.platform.reveal_path(path)
     }
 
     /// Opens the specified path with the system's default application.
     pub fn open_with_system(&self, path: &Path) {
+        if self.lab_holds_back("open_with_system", &path.display().to_string()) {
+            return;
+        }
         self.platform.open_with_system(path)
     }
 
@@ -2398,6 +2550,9 @@ impl App {
 
     /// Restarts the application.
     pub fn restart(&mut self) {
+        if self.lab_holds_back("restart", "") {
+            return;
+        }
         self.restart_observers
             .clone()
             .retain(|observer| observer(self));

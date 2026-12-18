@@ -149,6 +149,9 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    platform_asked: bool,
+    #[cfg(feature = "lab")]
+    pub(crate) lab_forced: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
@@ -196,6 +199,9 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            platform_asked: false,
+            #[cfg(feature = "lab")]
+            lab_forced: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
@@ -235,7 +241,20 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        let wanted = self.active_flag.load(Ordering::SeqCst);
+        self.platform_asked = wanted;
+        #[cfg(feature = "lab")]
+        let wanted = wanted || self.lab_forced;
+        self.active_this_frame = self.is_enabled() && wanted;
+    }
+
+    pub(crate) fn platform_asked(&self) -> bool {
+        self.platform_asked
+    }
+
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_nodes(&self) -> Vec<crate::LabNode> {
+        self.debug.lab_nodes(&self.focus_ids)
     }
 
     pub(crate) fn is_enabled(&self) -> bool {

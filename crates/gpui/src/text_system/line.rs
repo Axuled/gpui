@@ -137,13 +137,18 @@ impl ShapedLine {
             &mut Window,
         ),
     ) -> Result<()> {
-        paint_line(
+        #[cfg(feature = "lab")]
+        let before = window.lab_line_count();
+        let painted = paint_line(
             self.layout
                 .placement(origin, line_height, align, align_width),
             &self.decoration_runs,
             window,
             &mut paint_underline,
-        )
+        );
+        #[cfg(feature = "lab")]
+        window.lab_name_line(before, &self.text);
+        painted
     }
 
     /// Paint the background of the line to the window.
@@ -473,12 +478,17 @@ impl WrappedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        paint_line(
+        #[cfg(feature = "lab")]
+        let before = window.lab_line_count();
+        let painted = paint_line(
             self.placement(origin, line_height, align, bounds),
             &self.decoration_runs,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
-        )
+        );
+        #[cfg(feature = "lab")]
+        window.lab_name_line(before, &self.text);
+        painted
     }
 
     /// Paint the background of line of text to the window.
@@ -639,12 +649,25 @@ fn paint_line(
     window.paint_layer(|window| {
         let layout = line.layout;
         let line_height = line.line_height;
+        let scale = window.scale_factor();
         let baseline_offset = first_line_baseline_offset(
             line_height,
             layout.ascent,
             layout.descent,
-            window.scale_factor(),
+            scale,
         );
+        #[cfg(feature = "lab")]
+        if let Some(lab) = window.lab.as_mut() {
+            let baseline =
+                crate::util::round_half_toward_zero((line.origin.y + baseline_offset).0 * scale)
+                    / scale;
+            lab.lines.push(crate::LabLine {
+                x: line.origin.x.0,
+                baseline,
+                width: layout.width.0,
+                text: None,
+            });
+        }
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();

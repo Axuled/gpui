@@ -193,6 +193,16 @@ impl Element for Text {
         node.set_value(self.text.to_string());
     }
 
+    #[cfg(feature = "lab")]
+    fn lab_text(&self) -> Option<SharedString> {
+        Some(self.text.clone())
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_line_widths(&self, state: &Self::RequestLayoutState) -> (Vec<f32>, f32) {
+        lab_lines(&state.0, &self.text)
+    }
+
     fn request_layout(
         &mut self,
         id: Option<&GlobalElementId>,
@@ -256,6 +266,16 @@ impl Element for &'static str {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_text(&self) -> Option<SharedString> {
+        Some(SharedString::new_static(self))
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_line_widths(&self, state: &Self::RequestLayoutState) -> (Vec<f32>, f32) {
+        lab_lines(&state.0, self)
     }
 
     fn request_layout(
@@ -339,6 +359,16 @@ impl Element for SharedString {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_text(&self) -> Option<SharedString> {
+        Some(self.clone())
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_line_widths(&self, state: &Self::RequestLayoutState) -> (Vec<f32>, f32) {
+        lab_lines(&state.0, self)
     }
 
     fn request_layout(
@@ -588,6 +618,16 @@ impl Element for StyledText {
         None
     }
 
+    #[cfg(feature = "lab")]
+    fn lab_text(&self) -> Option<SharedString> {
+        Some(self.text.clone())
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_line_widths(&self, _state: &Self::RequestLayoutState) -> (Vec<f32>, f32) {
+        lab_lines(&self.layout, &self.text)
+    }
+
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -689,6 +729,10 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     placement: Option<TextPlacement>,
+    #[cfg(feature = "lab")]
+    lab_spacing: Vec<(usize, f32)>,
+    #[cfg(feature = "lab")]
+    lab_affix: Option<SharedString>,
 }
 
 #[derive(Clone, Copy)]
@@ -968,6 +1012,20 @@ impl TextMeasure {
         let first_baseline =
             first_baseline(&lines, line_height, scale).map(|b| (b - trim_top).max(Pixels::ZERO));
         if final_layout || element_state.0.borrow().is_none() {
+            #[cfg(feature = "lab")]
+            let lab_spacing: Vec<(usize, f32)> = runs
+                .iter()
+                .map(|r| (r.len, r.letter_spacing.0))
+                .collect();
+            #[cfg(feature = "lab")]
+            let lab_affix = match &text_style.text_overflow {
+                Some(
+                    TextOverflow::Truncate(affix)
+                    | TextOverflow::TruncateStart(affix)
+                    | TextOverflow::TruncateMiddle(affix),
+                ) => Some(affix.clone()),
+                None => None,
+            };
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
                 len,
@@ -978,6 +1036,10 @@ impl TextMeasure {
                 truncate_width,
                 size: Some(size),
                 placement: None,
+                #[cfg(feature = "lab")]
+                lab_spacing,
+                #[cfg(feature = "lab")]
+                lab_affix,
             });
         }
         LeafMeasurement {
@@ -1104,6 +1166,10 @@ impl TextLayoutInner {
             truncate_width: self.truncate_width,
             size: self.size,
             placement: None,
+            #[cfg(feature = "lab")]
+            lab_spacing: self.lab_spacing.clone(),
+            #[cfg(feature = "lab")]
+            lab_affix: self.lab_affix.clone(),
         }
     }
 }
@@ -1191,6 +1257,15 @@ impl TextLayout {
             bounds,
             align: window.text_style().text_align,
         });
+        #[cfg(feature = "lab")]
+        window.lab_text_shaped(
+            &element_state.lab_spacing,
+            lab_rows(&element_state.lines),
+            element_state
+                .lab_affix
+                .as_ref()
+                .and_then(|affix| lab_kept_width(&element_state.lines, affix)),
+        );
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -1498,6 +1573,16 @@ impl Element for InteractiveText {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_text(&self) -> Option<SharedString> {
+        Some(self.text.text.clone())
+    }
+
+    #[cfg(feature = "lab")]
+    fn lab_line_widths(&self, _state: &Self::RequestLayoutState) -> (Vec<f32>, f32) {
+        lab_lines(&self.text.layout, &self.text.text)
     }
 
     fn a11y_role(&self) -> Option<accesskit::Role> {
@@ -1841,6 +1926,54 @@ impl Element for InteractiveText {
     }
 }
 
+#[cfg(feature = "lab")]
+fn lab_rows(lines: &[WrappedLine]) -> Vec<f32> {
+    let mut rows = Vec::new();
+    for line in lines {
+        let layout = &line.layout.unwrapped_layout;
+        let mut starts = vec![0];
+        starts.extend(
+            line.wrap_boundaries()
+                .iter()
+                .map(|b| layout.runs[b.run_ix].glyphs[b.glyph_ix].index),
+        );
+        for (k, &start) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(line.text.len());
+            let end = start + line.text[start..end].trim_end().len();
+            rows.push((layout.x_for_index(end) - layout.x_for_index(start)).0);
+        }
+    }
+    rows
+}
+
+#[cfg(feature = "lab")]
+fn lab_kept_width(lines: &[WrappedLine], affix: &str) -> Option<f32> {
+    let line = lines.iter().rev().find(|l| l.text.ends_with(affix))?;
+    let layout = &line.layout.unwrapped_layout;
+    let at = line.text.len() - affix.len();
+    let row_start = line
+        .wrap_boundaries()
+        .iter()
+        .map(|b| &layout.runs[b.run_ix].glyphs[b.glyph_ix])
+        .filter(|g| g.index <= at)
+        .last()
+        .map_or(Pixels::ZERO, |g| g.position.x);
+    Some((layout.x_for_index(at) - row_start).0)
+}
+
+#[cfg(feature = "lab")]
+fn lab_lines(layout: &TextLayout, text: &str) -> (Vec<f32>, f32) {
+    let lines = layout.line_layouts();
+    let skip = text.len() - text.trim_start().len();
+    let lead = lines
+        .first()
+        .map_or(0., |l| l.unwrapped_layout.x_for_index(skip).0);
+    (
+        lines.iter().map(|l| l.unwrapped_layout.width.0).collect(),
+        lead,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2084,6 +2217,10 @@ mod tests {
             truncate_width: None,
             size: None,
             placement: None,
+            #[cfg(feature = "lab")]
+            lab_spacing: Vec::new(),
+            #[cfg(feature = "lab")]
+            lab_affix: None,
         }));
 
         assert_eq!(layout.wrapped_text(), "אב\nגד\nהו");

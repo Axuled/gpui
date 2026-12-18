@@ -70,6 +70,18 @@ pub trait Element: 'static + Sized {
     /// inspector and navigate to their source code.
     fn source_location(&self) -> Option<&'static panic::Location<'static>>;
 
+    /// Grove: text drawn by this element, for the UI lab recorder (Patch 52).
+    #[cfg(feature = "lab")]
+    fn lab_text(&self) -> Option<crate::SharedString> {
+        None
+    }
+
+    /// Grove: shaped unwrapped line widths and leading whitespace advance, for the UI lab (Patch 52).
+    #[cfg(feature = "lab")]
+    fn lab_line_widths(&self, _state: &Self::RequestLayoutState) -> (Vec<f32>, f32) {
+        (Vec::new(), 0.)
+    }
+
     /// Before an element can be painted, we need to know where it's going to be and how big it is.
     /// Use this method to request a layout from Taffy and initialize the element's state.
     fn request_layout(
@@ -459,6 +471,8 @@ impl<E: Element> Drawable<E> {
 
                 let bounds = window.layout_bounds(layout_id);
                 let mut pushed_a11y_node = false;
+                #[cfg(feature = "lab")]
+                let mut lab_a11y_node: Option<u64> = None;
                 if window.a11y.is_active() {
                     if let Some(global_id) = global_id.as_ref() {
                         if let Some(role) = self.element.a11y_role() {
@@ -468,6 +482,10 @@ impl<E: Element> Drawable<E> {
                             node.set_bounds(a11y_device_rect(bounds, scale));
                             self.element.write_a11y_info(&mut node);
                             pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
+                            #[cfg(feature = "lab")]
+                            if pushed_a11y_node {
+                                lab_a11y_node = Some(node_id.0);
+                            }
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -490,6 +508,68 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
+                #[cfg(feature = "lab")]
+                let lab_font = (window.lab.is_some() && self.element.lab_text().is_some()).then(|| {
+                    let style = window.text_style();
+                    let rem = window.rem_size();
+                    let font_size = style.font_size.to_pixels(rem);
+                    let line_height = if style.line_height_normal {
+                        window
+                            .text_system()
+                            .normal_line_height(&style.font(), font_size, window.scale_factor())
+                            .unwrap_or_else(|| style.line_height.to_pixels(style.font_size, rem))
+                    } else {
+                        style.line_height.to_pixels(style.font_size, rem)
+                    };
+                    crate::LabFont {
+                        family: style.font_family.clone(),
+                        size: font_size.0,
+                        line_height: line_height.0,
+                        weight: style.font_weight.0,
+                        color: style.color,
+                        letter_spacing: style.letter_spacing.0,
+                    }
+                });
+                #[cfg(feature = "lab")]
+                let lab_pushed = if let Some(lab) = window.lab.as_mut() {
+                    let index = lab.boxes.len();
+                    lab.boxes.push(crate::LabBox {
+                        source: self.element.source_location(),
+                        id: global_id
+                            .as_ref()
+                            .and_then(|g| g.last())
+                            .map(|id| format!("{id:?}")),
+                        key: global_id
+                            .as_ref()
+                            .and_then(|g| g.last())
+                            .map(|id| id.to_string()),
+                        path: global_id.as_ref().map(|g| {
+                            g.iter()
+                                .map(|id| id.to_string())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        }),
+                        kind: std::any::type_name::<E>()
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(""),
+                        text: self.element.lab_text(),
+                        font: lab_font,
+                        line_widths: Vec::new(),
+                        lead: 0.,
+                        letter_spacing: Vec::new(),
+                        rows: Vec::new(),
+                        kept_width: None,
+                        parent: lab.stack.last().copied(),
+                        bounds,
+                        a11y: lab_a11y_node,
+                    });
+                    lab.stack.push(index);
+                    true
+                } else {
+                    false
+                };
+
                 let (node_id, mut prepaint) = window.prepaint_dispatch_node(layout_id, |window| {
                     self.element.prepaint(
                         global_id.as_ref(),
@@ -500,6 +580,17 @@ impl<E: Element> Drawable<E> {
                         cx,
                     )
                 });
+
+                #[cfg(feature = "lab")]
+                if lab_pushed {
+                    let (widths, lead) = self.element.lab_line_widths(&request_layout);
+                    if let Some(lab) = window.lab.as_mut()
+                        && let Some(index) = lab.stack.pop()
+                    {
+                        lab.boxes[index].line_widths = widths;
+                        lab.boxes[index].lead = lead;
+                    }
+                }
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
