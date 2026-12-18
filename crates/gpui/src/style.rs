@@ -165,6 +165,151 @@ pub struct GridTemplate {
     pub min_size: GridTemplateMinSize,
 }
 
+/// One CSS Grid track (`22px`, `1fr`, `minmax(0px, 1fr)`, `auto`, `min-content`, `max-content`).
+#[derive(Copy, Clone, PartialEq, Debug, JsonSchema, Serialize, Deserialize)]
+pub struct GridTrack {
+    /// Minimum track breadth.
+    pub min: TrackBreadth,
+    /// Maximum track breadth (`Fr` takes a share of free space).
+    pub max: TrackBreadth,
+}
+
+/// One bound of a CSS Grid track ([`GridTrack`]).
+#[derive(Copy, Clone, PartialEq, Debug, JsonSchema, Serialize, Deserialize)]
+pub enum TrackBreadth {
+    /// Fixed length or percentage (`relative(0.5)` = 50%).
+    Length(DefiniteLength),
+    /// Flexible share of free space (`fr`). As a minimum, behaves as `Auto`.
+    Fr(f32),
+    /// Sized by the track's items (`auto`).
+    Auto,
+    /// Minimum content size (`min-content`).
+    MinContent,
+    /// Maximum content size (`max-content`).
+    MaxContent,
+}
+
+/// CSS `fr` flexible grid track share unit.
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub struct Fr(pub f32);
+
+/// Constructs a flexible grid track share (`fr(1.0)` = CSS `1fr`).
+pub fn fr(share: f32) -> Fr {
+    Fr(share)
+}
+
+/// Constructs a `minmax(min, max)` CSS Grid track.
+pub fn minmax(min: impl Into<TrackBreadth>, max: impl Into<TrackBreadth>) -> GridTrack {
+    GridTrack {
+        min: min.into(),
+        max: max.into(),
+    }
+}
+
+impl GridTrack {
+    /// CSS `auto` track.
+    pub fn auto() -> Self {
+        Self {
+            min: TrackBreadth::Auto,
+            max: TrackBreadth::Auto,
+        }
+    }
+
+    /// CSS `min-content` track.
+    pub fn min_content() -> Self {
+        Self {
+            min: TrackBreadth::MinContent,
+            max: TrackBreadth::MinContent,
+        }
+    }
+
+    /// CSS `max-content` track.
+    pub fn max_content() -> Self {
+        Self {
+            min: TrackBreadth::MaxContent,
+            max: TrackBreadth::MaxContent,
+        }
+    }
+}
+
+impl From<Fr> for TrackBreadth {
+    fn from(share: Fr) -> Self {
+        TrackBreadth::Fr(share.0)
+    }
+}
+
+impl From<DefiniteLength> for TrackBreadth {
+    fn from(length: DefiniteLength) -> Self {
+        TrackBreadth::Length(length)
+    }
+}
+
+impl From<AbsoluteLength> for TrackBreadth {
+    fn from(length: AbsoluteLength) -> Self {
+        TrackBreadth::Length(length.into())
+    }
+}
+
+impl From<Pixels> for TrackBreadth {
+    fn from(length: Pixels) -> Self {
+        TrackBreadth::Length(length.into())
+    }
+}
+
+impl From<Length> for TrackBreadth {
+    fn from(length: Length) -> Self {
+        match length {
+            Length::Definite(length) => TrackBreadth::Length(length),
+            Length::Auto => TrackBreadth::Auto,
+        }
+    }
+}
+
+impl From<TrackBreadth> for GridTrack {
+    fn from(breadth: TrackBreadth) -> Self {
+        match breadth {
+            TrackBreadth::Fr(_) => GridTrack {
+                min: TrackBreadth::Auto,
+                max: breadth,
+            },
+            _ => GridTrack {
+                min: breadth,
+                max: breadth,
+            },
+        }
+    }
+}
+
+impl From<Fr> for GridTrack {
+    fn from(share: Fr) -> Self {
+        TrackBreadth::from(share).into()
+    }
+}
+
+impl From<DefiniteLength> for GridTrack {
+    fn from(length: DefiniteLength) -> Self {
+        TrackBreadth::from(length).into()
+    }
+}
+
+impl From<AbsoluteLength> for GridTrack {
+    fn from(length: AbsoluteLength) -> Self {
+        TrackBreadth::from(length).into()
+    }
+}
+
+impl From<Pixels> for GridTrack {
+    fn from(length: Pixels) -> Self {
+        TrackBreadth::from(length).into()
+    }
+}
+
+impl From<Length> for GridTrack {
+    fn from(length: Length) -> Self {
+        TrackBreadth::from(length).into()
+    }
+}
+
 /// The CSS styling that can be applied to an element via the `Styled` trait
 #[derive(Clone, Refineable, Debug)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -296,9 +441,27 @@ pub struct Style {
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
 
+    /// Explicit CSS `grid-template-columns` track list (overrides `grid_cols` when set).
+    pub grid_col_tracks: Option<Vec<GridTrack>>,
+
     /// The row span of this element
     /// Equivalent to the Tailwind `grid-rows-<number>`
     pub grid_rows: Option<GridTemplate>,
+
+    /// Explicit CSS `grid-template-rows` track list (overrides `grid_rows` when set).
+    pub grid_row_tracks: Option<Vec<GridTrack>>,
+
+    /// Implicit CSS `grid-auto-rows` track list.
+    pub grid_auto_rows: Option<Vec<GridTrack>>,
+
+    /// Implicit CSS `grid-auto-columns` track list.
+    pub grid_auto_cols: Option<Vec<GridTrack>>,
+
+    /// Default inline-axis alignment for grid items (`justify-items`).
+    pub justify_items: Option<JustifyItems>,
+
+    /// Inline-axis self-alignment for a grid item (`justify-self`).
+    pub justify_self: Option<JustifySelf>,
 
     /// The grid location of this element
     pub grid_location: Option<GridLocation>,
@@ -719,7 +882,13 @@ impl Default for Style {
             mouse_cursor: None,
             opacity: None,
             grid_rows: None,
+            grid_row_tracks: None,
             grid_cols: None,
+            grid_col_tracks: None,
+            grid_auto_rows: None,
+            grid_auto_cols: None,
+            justify_items: None,
+            justify_self: None,
             grid_location: None,
 
             #[cfg(debug_assertions)]

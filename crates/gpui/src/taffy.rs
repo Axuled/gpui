@@ -938,13 +938,19 @@ layout_style! {
     flex_grow: f32,
     flex_shrink: f32,
     grid_rows: Option<GridTemplate>,
+    grid_row_tracks: Option<Vec<crate::GridTrack>>,
     grid_cols: Option<GridTemplate>,
+    grid_col_tracks: Option<Vec<crate::GridTrack>>,
+    grid_auto_rows: Option<Vec<crate::GridTrack>>,
+    grid_auto_cols: Option<Vec<crate::GridTrack>>,
+    justify_items: Option<crate::JustifyItems>,
+    justify_self: Option<crate::JustifySelf>,
     grid_location: Option<crate::GridLocation>,
 }
 
 impl LayoutStyle {
     fn to_taffy(&self) -> taffy::style::Style {
-        use taffy::style_helpers::{fr, length, minmax, repeat};
+        use taffy::style_helpers::{fr, length, minmax, percent, repeat};
 
         let rem_size = self.rem_size;
         let scale_factor = self.scale_factor;
@@ -989,6 +995,60 @@ impl LayoutStyle {
             .unwrap_or_default()
         }
 
+        let breadth_min = |b: &crate::TrackBreadth| -> taffy::style::MinTrackSizingFunction {
+            match b {
+                crate::TrackBreadth::Length(DefiniteLength::Absolute(len)) => {
+                    length(len.to_pixels(rem_size).scale(scale_factor).0)
+                }
+                crate::TrackBreadth::Length(DefiniteLength::Fraction(f)) => percent(*f),
+                crate::TrackBreadth::Fr(_) | crate::TrackBreadth::Auto => {
+                    taffy::style::MinTrackSizingFunction::auto()
+                }
+                crate::TrackBreadth::MinContent => {
+                    taffy::style::MinTrackSizingFunction::min_content()
+                }
+                crate::TrackBreadth::MaxContent => {
+                    taffy::style::MinTrackSizingFunction::max_content()
+                }
+            }
+        };
+        let breadth_max = |b: &crate::TrackBreadth| -> taffy::style::MaxTrackSizingFunction {
+            match b {
+                crate::TrackBreadth::Length(DefiniteLength::Absolute(len)) => {
+                    length(len.to_pixels(rem_size).scale(scale_factor).0)
+                }
+                crate::TrackBreadth::Length(DefiniteLength::Fraction(f)) => percent(*f),
+                crate::TrackBreadth::Fr(share) => fr(*share),
+                crate::TrackBreadth::Auto => taffy::style::MaxTrackSizingFunction::auto(),
+                crate::TrackBreadth::MinContent => {
+                    taffy::style::MaxTrackSizingFunction::min_content()
+                }
+                crate::TrackBreadth::MaxContent => {
+                    taffy::style::MaxTrackSizingFunction::max_content()
+                }
+            }
+        };
+        let track = |t: &crate::GridTrack| -> taffy::style::TrackSizingFunction {
+            minmax(breadth_min(&t.min), breadth_max(&t.max))
+        };
+        let template = |tracks: &Option<Vec<crate::GridTrack>>,
+                        repeated: &Option<GridTemplate>|
+         -> Vec<taffy::GridTemplateComponent<String>> {
+            match tracks {
+                Some(tracks) => tracks
+                    .iter()
+                    .map(|t| taffy::style::GridTemplateComponent::Single(track(t)))
+                    .collect(),
+                None => to_grid_repeat(repeated),
+            }
+        };
+        let implicit = |tracks: &Option<Vec<crate::GridTrack>>| -> Vec<taffy::style::TrackSizingFunction> {
+            tracks
+                .as_ref()
+                .map(|t| t.iter().map(track).collect())
+                .unwrap_or_default()
+        };
+
         taffy::style::Style {
             display: self.display.into(),
             overflow: self.overflow.into(),
@@ -1006,14 +1066,18 @@ impl LayoutStyle {
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),
             justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
+            justify_items: self.justify_items.map(Into::into).unwrap_or_default(),
+            justify_self: self.justify_self.map(|x| x.into()),
             gap: self.gap.to_taffy(rem_size, scale_factor),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
             flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
-            grid_template_rows: to_grid_repeat(&self.grid_rows),
-            grid_template_columns: to_grid_repeat(&self.grid_cols),
+            grid_template_rows: template(&self.grid_row_tracks, &self.grid_rows),
+            grid_template_columns: template(&self.grid_col_tracks, &self.grid_cols),
+            grid_auto_rows: implicit(&self.grid_auto_rows),
+            grid_auto_columns: implicit(&self.grid_auto_cols),
             grid_row: self
                 .grid_location
                 .as_ref()
@@ -2017,6 +2081,34 @@ mod tests {
         assert_eq!(
             taffy_border.left,
             taffy::style::LengthPercentage::length(2.0)
+        );
+    }
+
+    #[test]
+    fn grid_track_lists_and_justify_items_lower_to_taffy() {
+        use crate::{Display, GridTrack, JustifyItems, JustifySelf, fr, minmax};
+
+        let mut style = Style::default();
+        style.display = Display::Grid;
+        style.grid_col_tracks = Some(vec![
+            GridTrack::from(px(80.0)),
+            minmax(px(0.0), fr(1.0)),
+            GridTrack::from(fr(2.0)),
+        ]);
+        style.grid_auto_rows = Some(vec![GridTrack::auto()]);
+        style.justify_items = Some(JustifyItems::End);
+        style.justify_self = Some(JustifySelf::Center);
+
+        let taffy_style = LayoutStyle::new(&style, px(16.0), 1.0).to_taffy();
+        assert_eq!(taffy_style.grid_template_columns.len(), 3);
+        assert_eq!(taffy_style.grid_auto_rows.len(), 1);
+        assert_eq!(
+            taffy_style.justify_items,
+            taffy::style::AlignItems::from(JustifyItems::End)
+        );
+        assert_eq!(
+            taffy_style.justify_self,
+            Some(taffy::style::AlignSelf::from(JustifySelf::Center))
         );
     }
 }

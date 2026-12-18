@@ -1,7 +1,8 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
+    GridPlacement, GridTemplate, GridTemplateMinSize, GridTrack, Hsla, JustifyContent,
+    JustifyItems, JustifySelf, Length, SharedString,
     StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
     UnderlineStyle, WhiteSpace, px, relative, rems,
 };
@@ -828,6 +829,42 @@ pub trait Styled: Sized {
             repeat: rows,
             min_size: GridTemplateMinSize::MaxContent,
         });
+        self
+    }
+
+    /// Sets an explicit CSS `grid-template-columns` track list.
+    fn grid_template_cols(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_col_tracks = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Sets an explicit CSS `grid-template-rows` track list.
+    fn grid_template_rows(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_row_tracks = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Sets implicit CSS `grid-auto-rows` track sizing.
+    fn grid_auto_rows(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_auto_rows = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Sets implicit CSS `grid-auto-columns` track sizing.
+    fn grid_auto_cols(mut self, tracks: impl IntoIterator<Item = GridTrack>) -> Self {
+        self.style().grid_auto_cols = Some(tracks.into_iter().collect());
+        self
+    }
+
+    /// Sets CSS `justify-items` for grid children.
+    fn justify_items(mut self, align: JustifyItems) -> Self {
+        self.style().justify_items = Some(align);
+        self
+    }
+
+    /// Sets CSS `justify-self` for a grid item.
+    fn justify_self(mut self, align: JustifySelf) -> Self {
+        self.style().justify_self = Some(align);
         self
     }
 
