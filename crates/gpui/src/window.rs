@@ -6442,6 +6442,32 @@ impl Window {
         )
     }
 
+    /// Grove: like [`Self::request_measured_layout`], also reporting the leaf's first baseline
+    /// for flex `align-items: baseline` alignment (e.g. `widgets::Shimmer`).
+    pub fn request_measured_layout_with_baseline<F>(
+        &mut self,
+        style: Style,
+        measure: F,
+    ) -> LayoutId
+    where
+        F: Fn(
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                &mut Window,
+                &mut App,
+            ) -> LeafMeasurement
+            + 'static,
+    {
+        self.request_keyed_measure(
+            &style,
+            (),
+            |_, _| false,
+            move |_, known_dimensions, available_space, _, window, cx| {
+                measure(known_dimensions, available_space, window, cx)
+            },
+        )
+    }
+
     /// Like [`Self::request_measured_layout`], but `key` must describe everything the size depends
     /// on besides the known dimensions and available space: while it equals the key the element's
     /// node was last measured with, the sizes measured then can be used without calling `measure`

@@ -3730,12 +3730,14 @@ impl App {
                     window.platform_window.on_destroyed(Box::new(done));
                     cx.spawn(async move |cx| {
                         let _ = destroyed.await;
-                        cx.update(|cx| {
-                            cx.window_destroyed_observers.clone().retain(|callback| {
-                                callback(cx, window_id);
-                                true
+                        if let Some(app) = cx.app.upgrade() {
+                            app.borrow_mut().update(|cx| {
+                                cx.window_destroyed_observers.clone().retain(|callback| {
+                                    callback(cx, window_id);
+                                    true
+                                });
                             });
-                        });
+                        }
                     })
                     .detach();
 

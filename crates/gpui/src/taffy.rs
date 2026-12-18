@@ -39,7 +39,8 @@ trait Measure: Any {
 
 /// What a measure function found for a leaf node's content.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LeafMeasurement {
+pub struct LeafMeasurement {
+    /// Measured logical-pixel size of the leaf node.
     pub size: Size<Pixels>,
     /// The distance from the top of the content to its first baseline, such as that of
     /// the first line of text. Flex items aligned with `items_baseline` line up on it.
