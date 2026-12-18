@@ -595,6 +595,8 @@ struct TextLayoutInner {
     len: usize,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
+    trim_top: Pixels,
+    trim_bottom: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
@@ -727,7 +729,12 @@ impl TextMeasure {
         {
             return LeafMeasurement {
                 size,
-                first_baseline: first_baseline(&text_layout.lines, line_height),
+                first_baseline: first_baseline(
+                    &text_layout.lines,
+                    line_height,
+                    window.scale_factor(),
+                )
+                .map(|b| (b - text_layout.trim_top).max(Pixels::ZERO)),
             };
         }
 
@@ -844,12 +851,41 @@ impl TextMeasure {
         if let Some(max_lines) = text_style.line_clamp {
             size.height = size.height.min(line_height * max_lines as f32);
         }
-        let first_baseline = first_baseline(&lines, line_height);
+        let scale = window.scale_factor();
+        let (trim_top, trim_bottom) = if text_style.text_box_trim != crate::TextBoxTrim::None {
+            let owned;
+            let run_font = match runs.iter().find(|run| run.len > 0).map(|r| &r.font) {
+                Some(font) => font,
+                None => {
+                    owned = text_style.font();
+                    &owned
+                }
+            };
+            let (cap_height, x_height) = cx.text_system().text_box_metrics(run_font, font_size);
+            compute_trim_offsets(
+                &lines,
+                line_height,
+                cap_height,
+                x_height,
+                scale,
+                text_style.text_box_trim,
+                text_style.text_box_edge,
+            )
+        } else {
+            (Pixels::ZERO, Pixels::ZERO)
+        };
+        if trim_top != Pixels::ZERO || trim_bottom != Pixels::ZERO {
+            size.height = (size.height - trim_top - trim_bottom).max(Pixels::ZERO);
+        }
+        let first_baseline =
+            first_baseline(&lines, line_height, scale).map(|b| (b - trim_top).max(Pixels::ZERO));
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
                 len,
                 line_height,
+                trim_top,
+                trim_bottom,
                 wrap_width,
                 truncate_width,
                 size: Some(size),
@@ -864,9 +900,100 @@ impl TextMeasure {
 }
 
 /// The baseline the first of `lines` is painted on, measured from the top of the text.
-fn first_baseline(lines: &[WrappedLine], line_height: Pixels) -> Option<Pixels> {
+fn first_baseline(lines: &[WrappedLine], line_height: Pixels, scale: f32) -> Option<Pixels> {
     let line = lines.first()?;
-    Some(line.unwrapped_layout.baseline_offset(line_height))
+    if line.unwrapped_layout.ascent == Pixels::ZERO
+        && line.unwrapped_layout.descent == Pixels::ZERO
+    {
+        return None;
+    }
+    Some(crate::first_line_baseline_offset(
+        line_height,
+        line.unwrapped_layout.ascent,
+        line.unwrapped_layout.descent,
+        scale,
+    ))
+}
+
+fn compute_trim_offsets(
+    lines: &[WrappedLine],
+    line_height: Pixels,
+    cap_height: Option<Pixels>,
+    x_height: Option<Pixels>,
+    scale: f32,
+    trim: crate::TextBoxTrim,
+    edge: crate::TextBoxEdge,
+) -> (Pixels, Pixels) {
+    if trim == crate::TextBoxTrim::None {
+        return (Pixels::ZERO, Pixels::ZERO);
+    }
+    let has_metrics = |l: &WrappedLine| {
+        l.unwrapped_layout.ascent != Pixels::ZERO || l.unwrapped_layout.descent != Pixels::ZERO
+    };
+    if lines.len() == 1 {
+        let Some(only) = lines.first().filter(|l| has_metrics(l)) else {
+            return (Pixels::ZERO, Pixels::ZERO);
+        };
+        return crate::text_box_trim_offsets(
+            crate::TextBoxMetrics {
+                line_height,
+                ascent: only.unwrapped_layout.ascent,
+                descent: only.unwrapped_layout.descent,
+                cap_height,
+                x_height,
+            },
+            scale,
+            trim,
+            edge,
+        );
+    }
+    let top_trim = match trim {
+        crate::TextBoxTrim::TrimStart | crate::TextBoxTrim::TrimBoth => {
+            crate::TextBoxTrim::TrimStart
+        }
+        _ => crate::TextBoxTrim::None,
+    };
+    let bottom_trim = match trim {
+        crate::TextBoxTrim::TrimEnd | crate::TextBoxTrim::TrimBoth => crate::TextBoxTrim::TrimEnd,
+        _ => crate::TextBoxTrim::None,
+    };
+    let trim_top = lines
+        .first()
+        .filter(|l| has_metrics(l))
+        .map_or(Pixels::ZERO, |first| {
+            crate::text_box_trim_offsets(
+                crate::TextBoxMetrics {
+                    line_height,
+                    ascent: first.unwrapped_layout.ascent,
+                    descent: first.unwrapped_layout.descent,
+                    cap_height,
+                    x_height,
+                },
+                scale,
+                top_trim,
+                edge,
+            )
+            .0
+        });
+    let trim_bottom = lines
+        .last()
+        .filter(|l| has_metrics(l))
+        .map_or(Pixels::ZERO, |last| {
+            crate::text_box_trim_offsets(
+                crate::TextBoxMetrics {
+                    line_height,
+                    ascent: last.unwrapped_layout.ascent,
+                    descent: last.unwrapped_layout.descent,
+                    cap_height: None,
+                    x_height: None,
+                },
+                scale,
+                bottom_trim,
+                edge,
+            )
+            .1
+        });
+    (trim_top, trim_bottom)
 }
 
 impl TextLayoutInner {
@@ -883,6 +1010,8 @@ impl TextLayoutInner {
                 })
                 .collect(),
             line_height: self.line_height,
+            trim_top: self.trim_top,
+            trim_bottom: self.trim_bottom,
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
             size: self.size,
@@ -915,11 +1044,34 @@ impl TextLayout {
     ) -> TextMeasure {
         let text_style = window.text_style();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
-        let line_height = window.pixel_snap(
+        // Grove: CSS `line-height: normal` resolves from the active font's
+        // device-pixel metrics; explicit lengths stay exact (Patch 34).
+        let line_height = if text_style.line_height_normal {
+            let owned;
+            let run_font = match runs
+                .as_ref()
+                .and_then(|r| r.iter().find(|run| run.len > 0))
+                .map(|r| &r.font)
+            {
+                Some(font) => font,
+                None => {
+                    owned = text_style.font();
+                    &owned
+                }
+            };
+            window
+                .text_system()
+                .normal_line_height(run_font, font_size, window.scale_factor())
+                .unwrap_or_else(|| {
+                    text_style
+                        .line_height
+                        .to_pixels(font_size.into(), window.rem_size())
+                })
+        } else {
             text_style
                 .line_height
-                .to_pixels(font_size.into(), window.rem_size()),
-        );
+                .to_pixels(font_size.into(), window.rem_size())
+        };
 
         let runs = if let Some(runs) = runs {
             runs
@@ -938,7 +1090,10 @@ impl TextLayout {
         }
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &Window) {
+    fn prepaint(&self, mut bounds: Bounds<Pixels>, text: &str, window: &mut Window) {
+        if let Some(layout_id) = window.prepaint_layout_id {
+            bounds.origin.x = window.layout_origin_unsnapped(layout_id).x;
+        }
         let mut element_state = self.0.borrow_mut();
         let element_state = element_state
             .as_mut()
@@ -983,7 +1138,8 @@ impl TextLayout {
             .context("prepaint has not been performed")?;
 
         let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
+        let mut line_origin =
+            crate::point(bounds.origin.x, bounds.origin.y - element_state.trim_top);
         for line in &element_state.lines {
             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
                 line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
@@ -1013,7 +1169,8 @@ impl TextLayout {
         }
 
         let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
+        let mut line_origin =
+            crate::point(bounds.origin.x, bounds.origin.y - element_state.trim_top);
         let mut line_start_ix = 0;
         for line in &element_state.lines {
             let line_bottom = line_origin.y + line.size(line_height).height;
@@ -1043,7 +1200,8 @@ impl TextLayout {
             .expect("prepaint has not been performed");
         let line_height = element_state.line_height;
 
-        let mut line_origin = bounds.origin;
+        let mut line_origin =
+            crate::point(bounds.origin.x, bounds.origin.y - element_state.trim_top);
         let mut line_start_ix = 0;
 
         for line in &element_state.lines {
@@ -1691,6 +1849,8 @@ mod tests {
             len,
             lines: smallvec![line],
             line_height: px(20.),
+            trim_top: Pixels::ZERO,
+            trim_bottom: Pixels::ZERO,
             wrap_width: Some(px(20.)),
             truncate_width: None,
             size: None,

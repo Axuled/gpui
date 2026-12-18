@@ -320,8 +320,9 @@ pub use style::{
     AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap, Fr,
     GridTemplate, GridTemplateMinSize, GridTemplateRefinement, GridTrack, HighlightStyle,
     JustifyContent, JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style,
-    StyleRefinement, TextOverflow, TextStyle, TextStyleRefinement, TrackBreadth, Visibility,
-    WhiteSpace, combine_highlights, fr, minmax,
+    StyleRefinement, TextBoxEdge, TextBoxEdgeOver, TextBoxEdgeUnder, TextBoxTrim, TextOverflow,
+    TextStyle, TextStyleRefinement, TrackBreadth, Visibility, WhiteSpace, combine_highlights, fr,
+    minmax,
 };
 #[cfg(all(any(feature = "inspector", debug_assertions), not(rust_analyzer)))]
 pub use styled::styled_reflection;
@@ -342,11 +343,12 @@ pub use text_system::{
     FontMetrics, FontRun, FontStyle, FontWeight, GlyphId, GlyphRasterData, IndentAdjustment,
     InvalidFontFeatureTag, LineFragment, LineLayout, LineWrapper, LineWrapperHandle, MissingGlyph,
     MissingGlyphSink, PlacedLine, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    SYSTEM_FONT_FAMILIES, ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun, StrikethroughStyle,
-    StrikethroughStyleRefinement, TextAlign, TextRun, TextSystem, TruncateFrom, UnderlineStyle,
-    UnderlineStyleRefinement, VisualRow, WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine,
-    WrappedLineLayout, font, font_name_with_fallbacks, font_name_with_fallbacks_shared,
-    underline_y_offset,
+    SYSTEM_FONT_FAMILIES, ShapedGlyph, ShapedGlyphs, ShapedLine, ShapedLineCursor, ShapedRun,
+    StrikethroughStyle, StrikethroughStyleRefinement, TextAlign, TextBoxMetrics, TextRun,
+    TextSystem, TruncateFrom, UnderlineStyle, UnderlineStyleRefinement, VisualRow,
+    WindowTextSystem, WrapAffinity, WrapBoundary, WrappedLine, WrappedLineLayout,
+    first_line_baseline_offset, font, font_name_with_fallbacks, font_name_with_fallbacks_shared,
+    text_box_trim_offsets, underline_y_offset,
 };
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};

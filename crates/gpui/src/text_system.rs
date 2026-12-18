@@ -647,6 +647,77 @@ impl TextSystem {
         self.resolve_font_uncached(font)
     }
 
+    /// Resolves `font` without panicking when neither the font nor any fallback loads.
+    pub fn try_resolve_font(&self, font: &Font) -> Option<FontId> {
+        if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
+            self.fonts.read().resolutions.get(font)
+        {
+            return Some(*font_id);
+        }
+        self.try_resolve_font_uncached(font)
+    }
+
+    /// Grove: resolves `font` without panicking and returns its positive, finite
+    /// `(cap_height, x_height)` at `font_size` for CSS `text-box-edge`.
+    pub fn text_box_metrics(
+        &self,
+        font: &Font,
+        font_size: Pixels,
+    ) -> (Option<Pixels>, Option<Pixels>) {
+        if !font_size.0.is_finite() || font_size.0 <= 0.0 {
+            return (None, None);
+        }
+        let Some(font_id) = self.try_resolve_font(font) else {
+            return (None, None);
+        };
+        self.read_metrics(font_id, |metrics| {
+            let cap = metrics.cap_height(font_size);
+            let x = metrics.x_height(font_size);
+            (
+                (cap.0.is_finite() && cap.0 > 0.0).then_some(cap),
+                (x.0.is_finite() && x.0 > 0.0).then_some(x),
+            )
+        })
+    }
+
+    /// Grove: CSS `line-height: normal` in logical pixels, computed from the loaded
+    /// font's ascent, descent, and positive line gap rounded to whole device pixels
+    /// at `scale_factor`, matching Blink and [`first_line_baseline_offset`].
+    pub fn normal_line_height(
+        &self,
+        font: &Font,
+        font_size: Pixels,
+        scale_factor: f32,
+    ) -> Option<Pixels> {
+        if !scale_factor.is_finite()
+            || scale_factor <= 0.0
+            || !font_size.0.is_finite()
+            || font_size.0 < 0.0
+        {
+            return None;
+        }
+        let font_id = self.try_resolve_font(font)?;
+        let ascent_pos = self.ascent(font_id, font_size).0.abs();
+        let descent_pos = self.descent(font_id, font_size).0.abs();
+        let line_gap = self
+            .read_metrics(font_id, |m| m.line_gap(font_size))
+            .0
+            .max(0.0);
+        if !ascent_pos.is_finite()
+            || !descent_pos.is_finite()
+            || !line_gap.is_finite()
+            || (font_size.0 > 0.0 && ascent_pos + descent_pos <= 0.0)
+        {
+            return None;
+        }
+        Some(px(
+            ((ascent_pos * scale_factor).round()
+                + (descent_pos * scale_factor).round()
+                + (line_gap * scale_factor).round())
+                / scale_factor,
+        ))
+    }
+
     /// Prewarm any system font caches needed to shape text.
     ///
     /// This may be expensive, so callers should generally invoke it on a
@@ -835,6 +906,19 @@ impl TextSystem {
     }
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
+        self.try_resolve_font_uncached(font).unwrap_or_else(|| {
+            panic!(
+                "failed to resolve font '{}' or any of the fallbacks: {}",
+                font.family,
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| &fallback.family)
+                    .join(", ")
+            );
+        })
+    }
+
+    fn try_resolve_font_uncached(&self, font: &Font) -> Option<FontId> {
         self.note_family(&font.family);
         let mut font_error = None;
         let font_id = {
@@ -842,7 +926,7 @@ impl TextSystem {
             if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
                 font_ids.resolutions.get(font)
             {
-                return *font_id;
+                return Some(*font_id);
             }
 
             let mut lookup_font =
@@ -872,16 +956,7 @@ impl TextSystem {
         if let Some(error) = font_error {
             log::warn!("failed to load font {font:?}: {error:#}");
         }
-        font_id.unwrap_or_else(|| {
-            panic!(
-                "failed to resolve font '{}' or any of the fallbacks: {}",
-                font.family,
-                self.fallback_font_stack
-                    .iter()
-                    .map(|fallback| &fallback.family)
-                    .join(", ")
-            );
-        })
+        font_id
     }
 }
 

@@ -1,7 +1,8 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
-    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, TextBoxEdge,
+    TextBoxEdgeOver, TextBoxEdgeUnder, TextBoxTrim, UnderlineStyle, Window, WrappedLineLayout,
+    black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -529,6 +530,99 @@ impl DecorationCursor {
     }
 }
 
+/// Grove: vertical offset from a line's top to its painted baseline in logical
+/// pixels: ascent and descent rounded to whole device pixels and half-leading
+/// floored at device pixels, matching Blink (Patch 29).
+pub fn first_line_baseline_offset(
+    line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+    scale: f32,
+) -> Pixels {
+    let ascent = px((ascent.0 * scale).round() / scale);
+    let descent = px((descent.0 * scale).round() / scale);
+    // Blink floors half-leading in device pixels, with a small epsilon so
+    // exact integer device-pixel halves at 150% (2.9999998) do not floor down.
+    let padding_top =
+        px(((((line_height - ascent - descent) / 2.).0 * scale) + 1e-3).floor() / scale);
+    padding_top + ascent
+}
+
+/// Font and line metrics used to compute CSS `text-box-trim` offsets.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TextBoxMetrics {
+    /// Resolved line height in logical pixels.
+    pub line_height: Pixels,
+    /// Shaped line ascent in logical pixels.
+    pub ascent: Pixels,
+    /// Shaped line descent (positive magnitude) in logical pixels.
+    pub descent: Pixels,
+    /// Optional font cap height in logical pixels.
+    pub cap_height: Option<Pixels>,
+    /// Optional font x-height in logical pixels.
+    pub x_height: Option<Pixels>,
+}
+
+/// Grove: logical-pixel `(trim_top, trim_bottom)` offsets for CSS `text-box-trim`
+/// and `text-box-edge`, snapped to whole device pixels at `scale`.
+pub fn text_box_trim_offsets(
+    metrics: TextBoxMetrics,
+    scale: f32,
+    trim: TextBoxTrim,
+    edge: TextBoxEdge,
+) -> (Pixels, Pixels) {
+    if trim == TextBoxTrim::None
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !metrics.line_height.0.is_finite()
+        || !metrics.ascent.0.is_finite()
+        || !metrics.descent.0.is_finite()
+    {
+        return (Pixels::ZERO, Pixels::ZERO);
+    }
+    let base = first_line_baseline_offset(
+        metrics.line_height,
+        metrics.ascent,
+        metrics.descent,
+        scale,
+    );
+    let base_dp = (base.0 * scale).round();
+    let lh_dp = metrics.line_height.0 * scale;
+
+    let trim_top = if matches!(trim, TextBoxTrim::TrimStart | TextBoxTrim::TrimBoth) {
+        let target = match edge.over {
+            TextBoxEdgeOver::Cap => metrics
+                .cap_height
+                .filter(|c| c.0.is_finite() && c.0 > 0.0)
+                .map(|c| (c.0 * scale).round())
+                .unwrap_or_else(|| (metrics.ascent.0 * scale).round()),
+            TextBoxEdgeOver::Ex => metrics
+                .x_height
+                .filter(|x| x.0.is_finite() && x.0 > 0.0)
+                .map(|x| (x.0 * scale).round())
+                .unwrap_or_else(|| (metrics.ascent.0 * scale).round()),
+            TextBoxEdgeOver::Text | TextBoxEdgeOver::Auto => (metrics.ascent.0 * scale).round(),
+        };
+        px((base_dp - target).max(0.0) / scale)
+    } else {
+        Pixels::ZERO
+    };
+
+    let trim_bottom = if matches!(trim, TextBoxTrim::TrimEnd | TextBoxTrim::TrimBoth) {
+        let target = match edge.under {
+            TextBoxEdgeUnder::Alphabetic => 0.0,
+            TextBoxEdgeUnder::Text | TextBoxEdgeUnder::Auto => {
+                (metrics.descent.0 * scale).round()
+            }
+        };
+        px((lh_dp - base_dp - target).max(0.0) / scale)
+    } else {
+        Pixels::ZERO
+    };
+
+    (trim_top, trim_bottom)
+}
+
 fn paint_line(
     line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
@@ -545,7 +639,12 @@ fn paint_line(
     window.paint_layer(|window| {
         let layout = line.layout;
         let line_height = line.line_height;
-        let baseline_offset = layout.baseline_offset(line_height);
+        let baseline_offset = first_line_baseline_offset(
+            line_height,
+            layout.ascent,
+            layout.descent,
+            window.scale_factor(),
+        );
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
@@ -1203,7 +1302,12 @@ mod tests {
                     window,
                 );
                 let underline_y = underline_y_offset(line_height, line.ascent, line.descent);
-                let baseline_y = (line_height - line.ascent - line.descent) / 2. + line.ascent;
+                let baseline_y = first_line_baseline_offset(
+                    line_height,
+                    line.ascent,
+                    line.descent,
+                    window.scale_factor(),
+                );
                 let strikethrough_y = (line.ascent * 0.5 + baseline_y) * 0.5;
                 let wrapped = WrappedLine {
                     layout: Arc::new(WrappedLineLayout {
@@ -1936,7 +2040,12 @@ mod tests {
                         .map(|glyph| (glyph.bounds, glyph.tile, glyph.color, glyph.content_mask))
                         .collect::<Vec<_>>()
                 };
-                let baseline = layout.baseline_offset(height);
+                let baseline = first_line_baseline_offset(
+                    height,
+                    layout.ascent,
+                    layout.descent,
+                    window.scale_factor(),
+                );
                 let edges = [
                     mask.top() - last - baseline - offset - px(10.),
                     mask.top() - last - baseline - offset,
@@ -2332,5 +2441,35 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn text_box_trim_cap_alphabetic_matches_device_pixel_cap_height_across_scales() {
+        let metrics = TextBoxMetrics {
+            line_height: px(20.0),
+            ascent: px(12.59),
+            descent: px(3.14),
+            cap_height: Some(px(9.45)),
+            x_height: Some(px(6.8)),
+        };
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let (trim_top, trim_bottom) = text_box_trim_offsets(
+                metrics,
+                scale,
+                TextBoxTrim::TrimBoth,
+                TextBoxEdge::CAP_ALPHABETIC,
+            );
+            let trimmed_dp = ((metrics.line_height - trim_top - trim_bottom).0 * scale).round();
+            let cap_dp = (9.45_f32 * scale).round();
+            assert_eq!(trimmed_dp, cap_dp, "scale {scale}");
+            let base = first_line_baseline_offset(
+                metrics.line_height,
+                metrics.ascent,
+                metrics.descent,
+                scale,
+            );
+            let shifted_base_dp = ((base - trim_top).0 * scale).round();
+            assert_eq!(shifted_base_dp, cap_dp, "baseline at scale {scale}");
+        }
     }
 }

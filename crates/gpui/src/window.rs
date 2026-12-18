@@ -1287,13 +1287,15 @@ pub struct Window {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
-    prepaint_layout_id: Option<LayoutId>,
+    pub(crate) prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    /// Grove: when true, `paint_quad` skips device-pixel snapping (Patch 41-core).
+    exact_geometry: bool,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2478,6 +2480,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            exact_geometry: false,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3581,7 +3584,17 @@ impl Window {
 
     /// The line height associated with the current text style.
     pub fn line_height(&self) -> Pixels {
-        self.text_style().line_height_in_pixels(self.rem_size())
+        let style = self.text_style();
+        if style.line_height_normal {
+            let font_size = style.font_size.to_pixels(self.rem_size());
+            if let Some(normal) =
+                self.text_system()
+                    .normal_line_height(&style.font(), font_size, self.scale_factor())
+            {
+                return normal;
+            }
+        }
+        style.line_height_in_pixels(self.rem_size())
     }
 
     /// Rounds a logical value to the nearest device pixel.
@@ -4815,6 +4828,15 @@ impl Window {
         result
     }
 
+    /// Grove: quads painted inside `f` are placed and bordered at exact logical
+    /// coordinates rather than snapped to device pixels (Patch 41-core).
+    pub fn with_exact_geometry<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = std::mem::replace(&mut self.exact_geometry, true);
+        let result = f(self);
+        self.exact_geometry = previous;
+        result
+    }
+
     pub(crate) fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
@@ -5181,7 +5203,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        for shadow in shadows {
+        for shadow in shadows.iter().rev() {
             if shadow.inset {
                 continue;
             }
@@ -5190,7 +5212,8 @@ impl Window {
             if shape_bounds.is_empty() {
                 continue;
             }
-            let blur_radius = shadow.blur_radius.scale(scale_factor);
+            // Grove: CSS `box-shadow` blur radius is 2 * Gaussian sigma (Patches 62, 63).
+            let blur_radius = (shadow.blur_radius * 0.5).scale(scale_factor);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius,
@@ -5223,7 +5246,7 @@ impl Window {
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
-        for shadow in shadows {
+        for shadow in shadows.iter().rev() {
             if !shadow.inset {
                 continue;
             }
@@ -5239,7 +5262,7 @@ impl Window {
             };
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
-                blur_radius: shadow.blur_radius.scale(scale_factor),
+                blur_radius: (shadow.blur_radius * 0.5).scale(scale_factor),
                 bounds: element_bounds,
                 content_mask,
                 corner_radii: element_corner_radii,
@@ -5309,10 +5332,19 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let opacity = self.element_opacity();
-        let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
-        let corner_radii =
-            self.snap_corner_radii(quad.corner_radii, quad.bounds.size, snapped_bounds.size);
+        let scale_factor = self.scale_factor();
+        let (snapped_bounds, snapped_border_widths, corner_radii) = if self.exact_geometry {
+            (
+                quad.bounds.scale(scale_factor),
+                quad.border_widths.scale(scale_factor),
+                quad.corner_radii.scale(scale_factor),
+            )
+        } else {
+            let bounds = self.snap_bounds(quad.bounds);
+            let borders = self.snap_border_widths(quad.border_widths);
+            let radii = self.snap_corner_radii(quad.corner_radii, quad.bounds.size, bounds.size);
+            (bounds, borders, radii)
+        };
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
@@ -6103,6 +6135,19 @@ impl Window {
         let snapped_offset = self.pixel_snap_point(self.element_offset());
         bounds.origin += snapped_offset;
         bounds
+    }
+
+    /// Grove: unsnapped layout origin for `layout_id` in window pixels (Patch 35).
+    pub fn layout_origin_unsnapped(&mut self, layout_id: LayoutId) -> Point<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+
+        let scale_factor = self.scale_factor();
+        let origin = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .layout_origin_unsnapped(layout_id, scale_factor);
+        origin + self.element_offset()
     }
 
     /// This method should be called during `prepaint`. You can use

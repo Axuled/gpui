@@ -766,13 +766,33 @@ pub trait Styled: Sized {
     /// A fraction such as `relative(1.5)` is inherited as a multiplier, like
     /// unitless `line-height: 1.5` in CSS. Each child applies it to its own font size.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
-        self.text_style().line_height = Some(line_height.into());
+        let text = self.text_style();
+        text.line_height = Some(line_height.into());
+        text.line_height_normal = Some(false);
+        self
+    }
+
+    /// Sets CSS `line-height: normal`, resolved from the active font's device-pixel metrics.
+    fn line_height_normal(mut self) -> Self {
+        self.text_style().line_height_normal = Some(true);
         self
     }
 
     /// Sets extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
     fn letter_spacing(mut self, spacing: impl Into<crate::Pixels>) -> Self {
         self.text_style().letter_spacing = Some(spacing.into());
+        self
+    }
+
+    /// Sets CSS `text-box-trim` for this element and its children.
+    fn text_box_trim(mut self, trim: crate::TextBoxTrim) -> Self {
+        self.text_style().text_box_trim = Some(trim);
+        self
+    }
+
+    /// Sets CSS `text-box-edge` for this element and its children.
+    fn text_box_edge(mut self, edge: crate::TextBoxEdge) -> Self {
+        self.text_style().text_box_edge = Some(edge);
         self
     }
 

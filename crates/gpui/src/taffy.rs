@@ -695,6 +695,19 @@ impl TaffyLayoutEngine {
         self.absolute_layout(id, scale_factor).bounds
     }
 
+    /// Grove: unsnapped absolute outer origin of `id` in logical pixels (Patch 35).
+    pub(crate) fn layout_origin_unsnapped(
+        &mut self,
+        id: LayoutId,
+        scale_factor: f32,
+    ) -> Point<Pixels> {
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        Point {
+            x: Pixels(origin.x / scale_factor),
+            y: Pixels(origin.y / scale_factor),
+        }
+    }
+
     pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
         let origin = self.absolute_layout(id, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);

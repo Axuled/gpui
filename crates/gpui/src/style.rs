@@ -566,6 +566,90 @@ pub enum TextOverflow {
     TruncateMiddle(SharedString),
 }
 
+/// Controls which ends of a text block are trimmed to font metrics, per CSS `text-box-trim`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TextBoxTrim {
+    /// Do not trim either edge (default CSS behavior).
+    #[default]
+    None,
+
+    /// Trim above the first formatted line.
+    TrimStart,
+
+    /// Trim below the last formatted line.
+    TrimEnd,
+
+    /// Trim above the first line and below the last line.
+    TrimBoth,
+}
+
+/// The over-edge metric targeted when trimming the start of a text block, per CSS `text-box-edge`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TextBoxEdgeOver {
+    /// Use the default text-over metric.
+    #[default]
+    Auto,
+
+    /// Trim to the font's text-over (ascent) edge.
+    Text,
+
+    /// Trim to the font's cap-height edge.
+    Cap,
+
+    /// Trim to the font's x-height edge.
+    Ex,
+}
+
+/// The under-edge metric targeted when trimming the end of a text block, per CSS `text-box-edge`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TextBoxEdgeUnder {
+    /// Use the default text-under metric.
+    #[default]
+    Auto,
+
+    /// Trim to the font's text-under (descent) edge.
+    Text,
+
+    /// Trim to the alphabetic baseline.
+    Alphabetic,
+}
+
+/// The over and under font metrics targeted by [`TextBoxTrim`], per CSS `text-box-edge`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct TextBoxEdge {
+    /// Metric trimmed from the top of the first line.
+    pub over: TextBoxEdgeOver,
+
+    /// Metric trimmed from the bottom of the last line.
+    pub under: TextBoxEdgeUnder,
+}
+
+impl TextBoxEdge {
+    /// Default automatic text edges (`auto`).
+    pub const AUTO: Self = Self {
+        over: TextBoxEdgeOver::Auto,
+        under: TextBoxEdgeUnder::Auto,
+    };
+
+    /// Trim over-edge to cap height and under-edge to alphabetic baseline (`cap alphabetic`).
+    pub const CAP_ALPHABETIC: Self = Self {
+        over: TextBoxEdgeOver::Cap,
+        under: TextBoxEdgeUnder::Alphabetic,
+    };
+
+    /// Trim over-edge to x-height and under-edge to alphabetic baseline (`ex alphabetic`).
+    pub const EX_ALPHABETIC: Self = Self {
+        over: TextBoxEdgeOver::Ex,
+        under: TextBoxEdgeUnder::Alphabetic,
+    };
+
+    /// Trim both edges to the font's text ascent and descent (`text`).
+    pub const TEXT: Self = Self {
+        over: TextBoxEdgeOver::Text,
+        under: TextBoxEdgeUnder::Text,
+    };
+}
+
 /// The properties that can be used to style text in GPUI
 #[derive(Refineable, Clone, Debug, PartialEq)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -587,6 +671,9 @@ pub struct TextStyle {
 
     /// Line height in pixels, rems, or a multiplier of each element's font size.
     pub line_height: DefiniteLength,
+
+    /// When true, resolve CSS `line-height: normal` from the active font's device-pixel metrics.
+    pub line_height_normal: bool,
 
     /// The font weight, e.g. bold
     pub font_weight: FontWeight,
@@ -617,6 +704,12 @@ pub struct TextStyle {
 
     /// Extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
     pub letter_spacing: Pixels,
+
+    /// CSS `text-box-trim` controlling whether half-leading/metrics are trimmed off text edges.
+    pub text_box_trim: TextBoxTrim,
+
+    /// CSS `text-box-edge` selecting the font metrics targeted by `text_box_trim`.
+    pub text_box_edge: TextBoxEdge,
 }
 
 impl Default for TextStyle {
@@ -629,6 +722,7 @@ impl Default for TextStyle {
             font_fallbacks: None,
             font_size: rems(1.).into(),
             line_height: phi(),
+            line_height_normal: false,
             font_weight: FontWeight::default(),
             font_style: FontStyle::default(),
             background_color: None,
@@ -639,6 +733,8 @@ impl Default for TextStyle {
             text_align: TextAlign::default(),
             line_clamp: None,
             letter_spacing: Pixels::ZERO,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::AUTO,
         }
     }
 }
