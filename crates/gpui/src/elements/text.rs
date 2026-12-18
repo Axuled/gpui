@@ -170,7 +170,7 @@ macro_rules! text {
 }
 
 impl Element for Text {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = <SharedString as Element>::RequestLayoutState;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -247,7 +247,7 @@ impl Element for Text {
 }
 
 impl Element for &'static str {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = (TextLayout, Option<crate::text_selection::Piece>);
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -265,9 +265,17 @@ impl Element for &'static str {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let piece =
+            crate::text_selection::piece(window, None, crate::text_selection::Join::Auto);
+        let runs = piece
+            .as_ref()
+            .and_then(|p| p.selected(self.len()))
+            .map(|(range, color)| {
+                crate::text_selection::marked_runs(self.len(), range, color, window)
+            });
         let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, window, cx);
-        (layout_id, state)
+        let layout_id = state.layout(SharedString::new_static(self), runs, window, cx);
+        (layout_id, (state, piece))
     }
 
     fn prepaint(
@@ -279,7 +287,16 @@ impl Element for &'static str {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self, window)
+        let (layout, piece) = text_layout;
+        layout.prepaint(bounds, self, window);
+        if let Some(piece) = piece {
+            piece.place(
+                SharedString::new_static(self),
+                bounds,
+                window.content_mask().bounds,
+                layout.clone(),
+            );
+        }
     }
 
     fn paint(
@@ -287,12 +304,12 @@ impl Element for &'static str {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        text_layout: &mut TextLayout,
+        text_layout: &mut Self::RequestLayoutState,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        text_layout.paint(self, window, cx)
+        text_layout.0.paint(self, window, cx)
     }
 }
 
@@ -313,7 +330,7 @@ impl IntoElement for Cow<'static, str> {
 }
 
 impl Element for SharedString {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = (TextLayout, Option<crate::text_selection::Piece>);
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -331,9 +348,17 @@ impl Element for SharedString {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let piece =
+            crate::text_selection::piece(window, None, crate::text_selection::Join::Auto);
+        let runs = piece
+            .as_ref()
+            .and_then(|p| p.selected(self.len()))
+            .map(|(range, color)| {
+                crate::text_selection::marked_runs(self.len(), range, color, window)
+            });
         let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
-        (layout_id, state)
+        let layout_id = state.layout(self.clone(), runs, window, cx);
+        (layout_id, (state, piece))
     }
 
     fn prepaint(
@@ -345,7 +370,16 @@ impl Element for SharedString {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref(), window)
+        let (layout, piece) = text_layout;
+        layout.prepaint(bounds, self.as_ref(), window);
+        if let Some(piece) = piece {
+            piece.place(
+                self.clone(),
+                bounds,
+                window.content_mask().bounds,
+                layout.clone(),
+            );
+        }
     }
 
     fn paint(
@@ -358,7 +392,7 @@ impl Element for SharedString {
         window: &mut Window,
         cx: &mut App,
     ) {
-        text_layout.paint(self.as_ref(), window, cx)
+        text_layout.0.paint(self.as_ref(), window, cx)
     }
 }
 
@@ -373,6 +407,9 @@ pub struct StyledText {
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
     layout: TextLayout,
+    selection: (Option<u64>, crate::text_selection::Join),
+    piece: Option<crate::text_selection::Piece>,
+    copies: Option<crate::text_selection::Copies>,
 }
 
 impl StyledText {
@@ -384,7 +421,28 @@ impl StyledText {
             delayed_highlights: None,
             delayed_font_family_overrides: None,
             layout: TextLayout::default(),
+            selection: (None, crate::text_selection::Join::Auto),
+            piece: None,
+            copies: None,
         }
+    }
+
+    /// Grove: parts that copy as different text than they display (e.g. shortened paths).
+    pub fn with_copies(mut self, copies: Vec<(Range<usize>, SharedString)>) -> Self {
+        self.copies = (!copies.is_empty()).then(|| copies.into());
+        self
+    }
+
+    /// Grove: assigns a stable key within an enclosing select scope for virtual-list rows.
+    pub fn selection_key(mut self, key: u64) -> Self {
+        self.selection.0 = Some(key);
+        self
+    }
+
+    /// Grove: configures how this piece joins the preceding piece when copied.
+    pub fn selection_join(mut self, join: crate::text_selection::Join) -> Self {
+        self.selection.1 = join;
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -538,6 +596,27 @@ impl Element for StyledText {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let font_family_overrides = self.delayed_font_family_overrides.take();
+        self.piece = crate::text_selection::piece(window, self.selection.0, self.selection.1);
+        if let Some((range, color)) = self
+            .piece
+            .as_ref()
+            .and_then(|p| p.selected(self.text.len()))
+        {
+            match self.runs.take() {
+                Some(runs) => {
+                    self.runs = Some(crate::text_selection::mark_runs(runs, range, color))
+                }
+                None => {
+                    let mark = HighlightStyle {
+                        background_color: Some(color),
+                        ..Default::default()
+                    };
+                    let base = self.delayed_highlights.take().unwrap_or_default();
+                    self.delayed_highlights =
+                        Some(crate::combine_highlights(base, [(range, mark)]).collect());
+                }
+            }
+        }
         let mut runs = self.runs.take().or_else(|| {
             self.delayed_highlights.take().map(|delayed_highlights| {
                 Self::compute_runs(&self.text, &window.text_style(), delayed_highlights)
@@ -563,7 +642,16 @@ impl Element for StyledText {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text, window)
+        self.layout.prepaint(bounds, &self.text, window);
+        if let Some(piece) = self.piece.take() {
+            piece.place_copying(
+                self.text.clone(),
+                bounds,
+                window.content_mask().bounds,
+                self.layout.clone(),
+                self.copies.clone(),
+            );
+        }
     }
 
     fn paint(

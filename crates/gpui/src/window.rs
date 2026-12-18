@@ -1296,6 +1296,7 @@ pub struct Window {
     element_opacity: f32,
     /// Grove: when true, `paint_quad` skips device-pixel snapping (Patch 41-core).
     exact_geometry: bool,
+    pub(crate) text_selection: crate::text_selection::TextSelectionWindowState,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2481,6 +2482,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             exact_geometry: false,
+            text_selection: crate::text_selection::TextSelectionWindowState::default(),
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -6901,6 +6903,10 @@ impl Window {
             self.handle_inspector_mouse_event(event, cx);
             // When inspector is picking, all other mouse handling is skipped.
             return;
+        }
+
+        if event.is::<crate::MouseDownEvent>() {
+            self.text_selection.press_begins();
         }
 
         let root = self.rendered_frame.records.root();

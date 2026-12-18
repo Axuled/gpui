@@ -169,6 +169,8 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
+        let control = !self.interactivity.click_listeners.is_empty()
+            || !self.interactivity.aux_click_listeners.is_empty();
         let layout_id = window.with_image_cache(image_cache, |window| {
             self.interactivity.request_layout(
                 global_id,
@@ -177,11 +179,18 @@ impl Element for Div {
                 cx,
                 |style, window, cx| {
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        child_layout_ids = self
-                            .children
-                            .iter_mut()
-                            .map(|child| child.request_layout(window, cx))
-                            .collect::<SmallVec<_>>();
+                        let children = &mut self.children;
+                        let mut lay_out = |window: &mut Window| {
+                            children
+                                .iter_mut()
+                                .map(|child| child.request_layout(window, cx))
+                                .collect::<SmallVec<_>>()
+                        };
+                        child_layout_ids = if control {
+                            crate::text_selection::in_open(window, None, lay_out)
+                        } else {
+                            lay_out(window)
+                        };
                         window.request_layout(style, child_layout_ids.iter().copied(), cx)
                     })
                 },
@@ -299,6 +308,17 @@ impl Element for Div {
             .image_cache
             .as_mut()
             .map(|provider| provider.provide(window, cx));
+
+        if (!self.interactivity.click_listeners.is_empty()
+            || !self.interactivity.aux_click_listeners.is_empty())
+            && let Some(hitbox) = hitbox.clone()
+        {
+            window.on_mouse_event(move |_: &crate::MouseDownEvent, phase, window, _| {
+                if phase == crate::DispatchPhase::Capture && hitbox.is_hovered(window) {
+                    window.text_selection.press_on_control();
+                }
+            });
+        }
 
         window.with_image_cache(image_cache, |window| {
             self.interactivity.paint(

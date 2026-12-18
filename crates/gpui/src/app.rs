@@ -1090,6 +1090,7 @@ pub struct App {
     name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     pub(crate) text_stroke_firmness: Rc<Cell<f32>>,
+    pub(crate) active_text_selection: std::rc::Weak<RefCell<crate::text_selection::Scope>>,
 
     window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) mode: GpuiMode,
@@ -1152,6 +1153,7 @@ impl App {
                 text_system: text_system.clone(),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 text_stroke_firmness: Rc::new(Cell::new(0.0)),
+                active_text_selection: std::rc::Weak::new(),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,

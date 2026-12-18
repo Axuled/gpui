@@ -80,6 +80,7 @@ pub use debug_overlay::DebugFrameOverlayMode;
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
 pub mod queue;
+pub mod text_selection;
 
 #[cfg(any(test, feature = "bench-support"))]
 pub mod randomized_element_tree;
