@@ -10,6 +10,7 @@ pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
+use line_layout::RunSpec;
 pub use line_wrapper::*;
 use refineable::Refineable;
 use schemars::JsonSchema;
@@ -896,7 +897,7 @@ struct WindowFontCache {
 #[derive(Deref)]
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
-    font_runs_buffer: Cell<Vec<FontRun>>,
+    font_runs_buffer: Cell<Vec<RunSpec>>,
     font_cache: RefCell<WindowFontCache>,
     #[deref]
     text_system: Arc<TextSystem>,
@@ -1041,6 +1042,31 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_inner(text, font_size, runs, wrap_width, line_clamp, false)
+    }
+
+    /// Grove: shapes multi-line prose with browser-style hanging trailing spaces
+    /// at wrap boundaries so words that fit are never pushed onto the next row (Patch 3).
+    pub(crate) fn shape_text_hanging(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
+        self.shape_text_inner(text, font_size, runs, wrap_width, line_clamp, true)
+    }
+
+    fn shape_text_inner(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        hang_spaces: bool,
+    ) -> Result<SmallVec<[WrappedLine; 1]>> {
         if line_clamp == Some(0) {
             return Ok(SmallVec::new());
         }
@@ -1085,13 +1111,18 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
+                    && run.letter_spacing == font_run.letter_spacing
                     && !decoration_changed
+                    && !run.keep_whole
+                    && !font_run.keep_whole
                 {
                     font_run.len += run_len_within_line;
                 } else {
-                    font_runs.push(FontRun {
+                    font_runs.push(RunSpec {
                         len: run_len_within_line,
                         font_id,
+                        letter_spacing: run.letter_spacing,
+                        keep_whole: run.keep_whole,
                     });
                 }
 
@@ -1103,9 +1134,14 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            let layout = self.line_layout_cache.layout_wrapped_line(
+                &line_text,
+                font_size,
+                &font_runs,
+                wrap_width,
+                remaining,
+                hang_spaces,
+            );
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
@@ -1170,7 +1206,7 @@ impl WindowTextSystem {
         layout
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, runs: &[TextRun]) -> Vec<RunSpec> {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
@@ -1192,13 +1228,18 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && run.letter_spacing == font_run.letter_spacing
                 && !decoration_changed
+                && !run.keep_whole
+                && !font_run.keep_whole
             {
                 font_run.len += run.len;
             } else {
-                font_runs.push(FontRun {
+                font_runs.push(RunSpec {
                     len: run.len,
                     font_id,
+                    letter_spacing: run.letter_spacing,
+                    keep_whole: run.keep_whole,
                 });
             }
         }
@@ -1207,8 +1248,9 @@ impl WindowTextSystem {
     }
 
     fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
+        let specs: SmallVec<[RunSpec; 1]> = runs.iter().copied().map(RunSpec::from).collect();
         self.line_layout_cache
-            .layout_line(text, font_size, runs, None)
+            .layout_line(text, font_size, &specs, None)
             .width
     }
 
@@ -1437,6 +1479,10 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// Extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
+    pub letter_spacing: Pixels,
+    /// When true, line wrapping never breaks inside this run (e.g. inline badges/chips).
+    pub keep_whole: bool,
 }
 
 #[cfg(all(target_os = "macos", test))]

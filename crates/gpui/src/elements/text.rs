@@ -735,6 +735,7 @@ impl TextMeasure {
             (SharedString::default(), Cow::Borrowed(&[][..]))
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            line_wrapper.set_letter_spacing(text_style.letter_spacing);
             let (text, runs) = line_wrapper.truncate_at_hard_break(
                 text,
                 hard_line_end,
@@ -747,7 +748,22 @@ impl TextMeasure {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            line_wrapper.set_letter_spacing(text_style.letter_spacing);
             if let Some(max_lines) = text_style.line_clamp
+                && let Some(wrap_width) = wrap_width
+                && window
+                    .text_system()
+                    .shape_text_hanging(text.clone(), font_size, &runs, Some(wrap_width), None)
+                    .is_ok_and(|lines| {
+                        lines
+                            .iter()
+                            .map(|l| l.wrap_boundaries().len() + 1)
+                            .sum::<usize>()
+                            <= max_lines
+                    })
+            {
+                (text.clone(), Cow::Borrowed(runs.as_slice()))
+            } else if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
                 line_wrapper.truncate_wrapped_line(
@@ -786,17 +802,36 @@ impl TextMeasure {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
         // Text that fails to shape is measured as empty.
-        let lines = window
+        // Grove: wrap every line normally when clamping without ellipsis so the last
+        // visible soft row breaks on a word boundary instead of mid-word (Patch 93).
+        let clamp_for_shape = if truncate_width.is_none() && wrap_width.is_some() {
+            None
+        } else {
+            text_style.line_clamp
+        };
+        let mut lines = window
             .text_system()
-            .shape_text(
+            .shape_text_hanging(
                 text,
                 font_size,
                 &runs,
-                wrap_width,            // Wrap if we know the width.
-                text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                wrap_width,      // Wrap if we know the width.
+                clamp_for_shape, // Limit the number of lines if line_clamp is set.
             )
             .log_err()
             .unwrap_or_default();
+        if clamp_for_shape.is_none()
+            && let Some(max_lines) = text_style.line_clamp
+        {
+            let mut rows = 0usize;
+            lines.retain(|line| {
+                if rows >= max_lines {
+                    return false;
+                }
+                rows += line.wrap_boundaries().len() + 1;
+                true
+            });
+        }
 
         let mut size: Size<Pixels> = Size::default();
         let mut len = lines.len().saturating_sub(1);
@@ -805,6 +840,9 @@ impl TextMeasure {
             let line_size = line.size(line_height);
             size.height += line_size.height;
             size.width = size.width.max(line_size.width);
+        }
+        if let Some(max_lines) = text_style.line_clamp {
+            size.height = size.height.min(line_height * max_lines as f32);
         }
         let first_baseline = first_baseline(&lines, line_height);
         if final_layout || element_state.0.borrow().is_none() {

@@ -614,6 +614,9 @@ pub struct TextStyle {
 
     /// The number of lines to display before truncating the text
     pub line_clamp: Option<usize>,
+
+    /// Extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
+    pub letter_spacing: Pixels,
 }
 
 impl Default for TextStyle {
@@ -635,6 +638,7 @@ impl Default for TextStyle {
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
+            letter_spacing: Pixels::ZERO,
         }
     }
 }
@@ -668,6 +672,10 @@ impl TextStyle {
 
         if let Some(strikethrough) = style.strikethrough {
             self.strikethrough = Some(strikethrough);
+        }
+
+        if let Some(letter_spacing) = style.letter_spacing {
+            self.letter_spacing = letter_spacing;
         }
 
         self
@@ -704,6 +712,8 @@ impl TextStyle {
             background_color: self.background_color,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            letter_spacing: self.letter_spacing,
+            keep_whole: false,
         }
     }
 }
@@ -732,6 +742,9 @@ pub struct HighlightStyle {
 
     /// Similar to the CSS `opacity` property, this will cause the text to be less vibrant.
     pub fade_out: Option<f32>,
+
+    /// Extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
+    pub letter_spacing: Option<Pixels>,
 }
 
 impl HighlightStyle {
@@ -744,6 +757,7 @@ impl HighlightStyle {
             underline,
             strikethrough,
             fade_out,
+            letter_spacing,
         } = self;
         (
             color,
@@ -753,6 +767,7 @@ impl HighlightStyle {
             underline,
             strikethrough,
             fade_out.map(canonical_float_bits),
+            letter_spacing,
         )
     }
 }
@@ -957,6 +972,7 @@ impl From<&TextStyle> for HighlightStyle {
             underline: other.underline,
             strikethrough: other.strikethrough,
             fade_out: None,
+            letter_spacing: Some(other.letter_spacing),
         }
     }
 }
@@ -997,6 +1013,7 @@ impl HighlightStyle {
                         .unwrap_or(source_fade)
                 })
                 .or(self.fade_out),
+            letter_spacing: other.letter_spacing.or(self.letter_spacing),
         }
     }
 }
@@ -1411,6 +1428,7 @@ mod tests {
                 color: Some(red()),
                 wavy: true,
             }),
+            letter_spacing: None,
         };
         let expected_style = style_b;
 
@@ -1443,6 +1461,7 @@ mod tests {
                 color: None,
                 wavy: false,
             }),
+            letter_spacing: None,
         };
 
         let expected_style = HighlightStyle {
@@ -1461,6 +1480,7 @@ mod tests {
                 color: None,
                 wavy: false,
             }),
+            letter_spacing: None,
         };
 
         let style_c = style_c.highlight(style_d);

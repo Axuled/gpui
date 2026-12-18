@@ -31,6 +31,7 @@ pub struct LineWrapper {
     text_system: Arc<TextSystem>,
     pub(crate) font_id: FontId,
     pub(crate) font_size: Pixels,
+    pub(crate) letter_spacing: Pixels,
     char_widths: CharWidthCache,
     text_buffer: String,
 }
@@ -107,9 +108,15 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing: Pixels::ZERO,
             char_widths,
             text_buffer: String::new(),
         }
+    }
+
+    /// Sets the letter-spacing counted into every character's width during wrapping/truncation.
+    pub fn set_letter_spacing(&mut self, spacing: Pixels) {
+        self.letter_spacing = spacing;
     }
 
     pub(super) fn into_poolable_widths(self) -> Option<CharWidthCache> {
@@ -134,6 +141,7 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing,
         } = self;
         text.clear();
         for fragment in fragments {
@@ -152,8 +160,9 @@ impl LineWrapper {
             .grapheme_indices(true)
             .map(|(index, _)| index)
             .peekable();
+        let letter_spacing = *letter_spacing;
         let mut width_for_char = move |character| {
-            width_for_char(char_widths, character, text_system, *font_id, *font_size)
+            letter_spacing + width_for_char(char_widths, character, text_system, *font_id, *font_size)
         };
         let mut grapheme_start = (0, Pixels::ZERO);
         let mut measured_item = false;
@@ -511,13 +520,14 @@ impl LineWrapper {
 
     #[inline(always)]
     fn width_for_char(&mut self, c: char) -> Pixels {
-        width_for_char(
-            &mut self.char_widths,
-            c,
-            &self.text_system,
-            self.font_id,
-            self.font_size,
-        )
+        self.letter_spacing
+            + width_for_char(
+                &mut self.char_widths,
+                c,
+                &self.text_system,
+                self.font_id,
+                self.font_size,
+            )
     }
 
     fn width_for_grapheme(&mut self, grapheme: &str) -> Pixels {

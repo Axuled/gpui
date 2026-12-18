@@ -770,6 +770,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
+    fn letter_spacing(mut self, spacing: impl Into<crate::Pixels>) -> Self {
+        self.text_style().letter_spacing = Some(spacing.into());
+        self
+    }
+
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
