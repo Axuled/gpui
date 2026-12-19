@@ -144,6 +144,8 @@ pub(crate) struct FrameRecordsCheckpoint {
     tooltip_suppressors: u32,
     deferred_draws: usize,
     native_view_hitboxes: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds: usize,
     allocated_in_tx: usize,
     reused_in_tx: usize,
     touched_states_in_tx: usize,
@@ -511,10 +513,6 @@ impl FrameRecords {
         if !self.moving_marks.is_empty() {
             self.moving_marks.remove(id);
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if !self.debug_bounds.is_empty() {
-            self.debug_bounds.remove(id);
-        }
     }
 
     fn clear_record_paint_output(&mut self, id: FrameRecordId, freed: &mut FreedRecords) {
@@ -586,6 +584,10 @@ impl FrameRecords {
         }
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(id);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if !self.debug_bounds.is_empty() {
+            self.debug_bounds.remove(id);
         }
         self.clear_paint_sparse_lanes(id);
 
@@ -951,6 +953,8 @@ impl FrameRecords {
                 .native_view_hitboxes
                 .get(record_id)
                 .map_or(0, |v| v.len()),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds: self.debug_bounds.get(record_id).map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
             touched_states_in_tx: self.touched_states_in_tx.len(),
@@ -1011,6 +1015,13 @@ impl FrameRecords {
             natives.truncate(checkpoint.native_view_hitboxes);
             if natives.is_empty() {
                 self.native_view_hitboxes.remove(record_id);
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(bounds) = self.debug_bounds.get_mut(record_id) {
+            bounds.truncate(checkpoint.debug_bounds);
+            if bounds.is_empty() {
+                self.debug_bounds.remove(record_id);
             }
         }
 
@@ -1132,6 +1143,24 @@ impl FrameRecords {
         }
         for child in &record.paint_children {
             self.walk_paint_sparse(child.record, map, visit);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn walk_prepaint_sparse<'a, C: 'a>(
+        &'a self,
+        id: FrameRecordId,
+        map: &'a SparseMap<C>,
+        visit: &mut impl FnMut(&'a C),
+    ) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        if let Some(entries) = map.get(id) {
+            visit(entries);
+        }
+        for child in &record.prepaint_children {
+            self.walk_prepaint_sparse(child.record, map, visit);
         }
     }
 
@@ -1388,7 +1417,7 @@ impl FrameRecords {
     ) {
         out.clear();
         if !self.debug_bounds.is_empty() {
-            self.walk_paint_sparse(self.root, &self.debug_bounds, &mut |entries| {
+            self.walk_prepaint_sparse(self.root, &self.debug_bounds, &mut |entries| {
                 for (selector, bounds) in entries {
                     out.insert(selector.clone(), *bounds);
                 }

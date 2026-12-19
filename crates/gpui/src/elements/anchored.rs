@@ -380,19 +380,26 @@ impl Element for Anchored {
 
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
         // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
-        if desired.right() > limits.right() - edges.right {
+        // Attached placements compare against the window edge so a menu that already fits does not
+        // move; standalone `At`/`InPlace` floats respect the full margin inset.
+        let trigger_edges = if matches!(self.placement, Placement::Attached { .. }) {
+            Edges::default()
+        } else {
+            edges
+        };
+        if desired.right() > limits.right() - trigger_edges.right {
             desired.origin.x = limits.right() - edges.right - desired.size.width;
         }
-        if desired.left() < limits.left() + edges.left {
+        if desired.left() < limits.left() + trigger_edges.left {
             desired.origin.x = limits.left() + edges.left;
         }
 
         // Snap the vertical edges of the anchored element to the vertical edges of the window if
         // its vertical bounds overflow, aligning to the top if it is taller than the limits.
-        if desired.bottom() > limits.bottom() - edges.bottom {
+        if desired.bottom() > limits.bottom() - trigger_edges.bottom {
             desired.origin.y = limits.bottom() - edges.bottom - desired.size.height;
         }
-        if desired.top() < limits.top() + edges.top {
+        if desired.top() < limits.top() + trigger_edges.top {
             desired.origin.y = limits.top() + edges.top;
         }
 

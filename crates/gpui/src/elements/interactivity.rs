@@ -2179,6 +2179,13 @@ impl Interactivity {
             |mut element_state, window| {
                 let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
 
+                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+                if let Some(debug_selector) = &self.debug_selector {
+                    window
+                        .rendered_frame
+                        .record_debug_bounds(debug_selector.clone(), bounds);
+                }
+
                 if let Some(element_state) = element_state.as_mut() {
                     // Identified elements are inactive until a press, even before
                     // paint installs the handlers that allocate clicked_state.
@@ -2474,13 +2481,6 @@ impl Interactivity {
             |element_state, window| {
                 let style =
                     self.compute_style_internal(hitbox, element_state.as_deref(), window, cx);
-
-                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-                if let Some(debug_selector) = &self.debug_selector {
-                    window
-                        .rendered_frame
-                        .record_debug_bounds(debug_selector.clone(), bounds);
-                }
 
                 self.paint_hover_group_handler(window, cx);
 
