@@ -237,10 +237,10 @@ impl WindowsWindowState {
         appearance: WindowAppearance,
         border_offset: WindowBorderOffset,
     ) -> Result<Self> {
-        let scale_factor = {
+        let scale_factor = scale_override().unwrap_or_else(|| {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
-        };
+        });
         let restore_from_minimized = None;
         let renderer = graphics.create_renderer(hwnd)?;
         let callbacks = Callbacks::default();
@@ -603,6 +603,22 @@ impl WindowsWindowInner {
             .state
             .border_offset
             .window_rect_for_frame(frame, thickness);
+        if rect.right < -5_000 || rect.bottom < -5_000 {
+            // SAFETY: Positions a deliberately off-screen window directly without `SetWindowPlacement`
+            // clamping it back onto a visible monitor.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )?;
+            }
+            return Ok(());
+        }
         let mut placement = self.state.placement()?;
         let style = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as _);
         let info = get_monitor_info(self.state.display.get().handle)?;
@@ -932,6 +948,9 @@ impl WindowResources {
         dwexstyle |= WS_EX_WINDOWEDGE;
         if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
+        }
+        if deliberately_off_screen(params.window_bounds.get_bounds()) && !params.focus {
+            dwexstyle = (dwexstyle & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         }
 
         let hinstance = get_module_handle();
@@ -2330,13 +2349,25 @@ fn rect_bounds(rect: RECT) -> Bounds<DevicePixels> {
 /// The display ID locates the maximized or fullscreen HWND, not necessarily
 /// its restore frame. Logical coordinates can overlap at different scales;
 /// prefer the target display, then the first matching monitor in enumeration order.
+fn deliberately_off_screen(bounds: Bounds<Pixels>) -> bool {
+    f32::from(bounds.right()) < -10_000. || f32::from(bounds.bottom()) < -10_000.
+}
+
+pub(crate) fn scale_override() -> Option<f32> {
+    std::env::var("GROVE_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.5 && *s <= 4.0)
+}
+
 fn restore_bounds(
     target: WindowsDisplay,
     bounds: WindowBounds,
 ) -> (WindowsDisplay, Bounds<DevicePixels>) {
     let requested = bounds.get_bounds();
-    if target.check_given_bounds(requested) {
-        return (target, requested.to_device_pixels(target.scale_factor()));
+    let target_scale = scale_override().unwrap_or_else(|| target.scale_factor());
+    if deliberately_off_screen(requested) || target.check_given_bounds(requested) {
+        return (target, requested.to_device_pixels(target_scale));
     }
     if matches!(
         bounds,
