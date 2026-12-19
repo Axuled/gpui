@@ -1046,6 +1046,8 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    pub pad0: u32,
+    pub pad1: u32,
 }
 
 impl From<Quad> for Primitive {

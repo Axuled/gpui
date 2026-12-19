@@ -150,6 +150,25 @@ fn gradient_preserves_hard_stop_order() -> Result<()> {
 }
 
 #[test]
+fn radial_multi_stop_gradient_samples_center_middle_and_edge() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = gpui::radial_gradient_stops(
+        gpui::point(0.5, 0.5),
+        gpui::size(0.5, 0.5),
+        [
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::green(), 0.5),
+            linear_color_stop(gpui::blue(), 1.0),
+        ],
+    );
+    let image = render_gradient(renderer.as_mut(), 81, 81, background)?;
+    assert_pixel(&image, 40, 40, RED);
+    assert_pixel(&image, 60, 40, [0, 128, 0, 255]);
+    assert_pixel(&image, 80, 80, BLUE);
+    Ok(())
+}
+
+#[test]
 fn quads_draw_with_distinct_colors() -> Result<()> {
     let mut renderer = headless_renderer()?;
     let mut scene = Scene::default();
@@ -454,6 +473,8 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         border_color: color,
         corner_radii: Corners::default(),
         border_widths: Edges::default(),
+        pad0: 0,
+        pad1: 0,
     }
 }
 

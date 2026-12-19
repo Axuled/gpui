@@ -162,9 +162,10 @@ pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use clock::set_clock;
 pub use clock::clock_now;
 pub use color::{
-    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
+    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
+    gradient_table, gradient_table_len, green, hsla,
     linear_color_stop, linear_gradient, linear_gradient_stops, opaque_grey, pattern_slash,
-    radial_gradient_stops, red, rgb, rgba,
+    radial_gradient, radial_gradient_stops, red, rgb, rgba,
     solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 pub use easing::{

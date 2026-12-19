@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, LinearColorStop, MonochromeSprite, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -155,6 +156,8 @@ struct DirectXRenderPipelines {
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
+    gradient_stops: StructuredBuffer<LinearColorStop>,
+    gradient_stops_uploaded: usize,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -756,6 +759,24 @@ impl D3D11Renderer {
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
+        let table_len = gpui::gradient_table_len();
+        if table_len > self.pipelines.gradient_stops_uploaded {
+            let stops = gpui::gradient_table();
+            self.pipelines
+                .gradient_stops
+                .write(&devices.device, &devices.device_context, &stops)?;
+            self.pipelines.gradient_stops_uploaded = stops.len();
+        }
+        let gradient_views = [self.pipelines.gradient_stops.view.clone()];
+        unsafe {
+            devices
+                .device_context
+                .VSSetShaderResources(4, Some(&gradient_views));
+            devices
+                .device_context
+                .PSSetShaderResources(4, Some(&gradient_views));
+        }
+
         if !scene.shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
                 &devices.device,
@@ -1127,6 +1148,7 @@ impl DirectXRenderPipelines {
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
+        let gradient_stops = StructuredBuffer::new(device, "gradient_stops", 64)?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -1164,6 +1186,8 @@ impl DirectXRenderPipelines {
             path_tile_pipeline,
             path_curves,
             path_paints,
+            gradient_stops,
+            gradient_stops_uploaded: 0,
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,

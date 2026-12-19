@@ -750,6 +750,8 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    /// Elliptical radial gradient whose center (h, s) and radii (l, a) ride in `solid`.
+    RadialGradient = 4,
 }
 
 /// A color space for color interpolation.
@@ -776,7 +778,7 @@ impl Display for ColorSpace {
     }
 }
 
-/// A background color, which can be either a solid color or a linear gradient.
+/// A background color, which can be a solid color, gradient, or pattern.
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
@@ -785,9 +787,99 @@ pub struct Background {
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// Number of stops in this gradient. 0 or 2 live inline in `colors`;
+    /// more than 2 live in the global gradient table at `stop_offset`, with
+    /// `colors` holding the first and last stops.
+    #[serde(skip)]
+    pub(crate) stops: u32,
+    #[serde(skip)]
+    pub(crate) stop_offset: u32,
+    /// Opacity multiplier applied to table-stored gradient stops in the shader,
+    /// so fading a gradient never allocates new table entries.
+    #[serde(skip, default = "full_opacity")]
+    pub(crate) stop_alpha: f32,
 }
+
+fn full_opacity() -> f32 {
+    1.0
+}
+
+/// Every gradient with more than two stops keeps them here, once per distinct
+/// stop list; the table only grows, and each renderer uploads it when its
+/// length increases. Fading a gradient changes `stop_alpha`, not the table.
+mod gradient_table {
+    use super::LinearColorStop;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    /// About 1.3 MB on the GPU. Past this cap, new gradients fall back to their
+    /// first and last inline stops.
+    const MAX_STOPS: usize = 65_536;
+
+    #[derive(Default)]
+    struct Table {
+        stops: Vec<LinearColorStop>,
+        index: HashMap<Vec<u32>, u32>,
+        warned: bool,
+    }
+
+    static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Default::default);
+
+    fn table() -> std::sync::MutexGuard<'static, Table> {
+        TABLE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn key(stops: &[LinearColorStop]) -> Vec<u32> {
+        stops
+            .iter()
+            .flat_map(|s| {
+                [s.color.h, s.color.s, s.color.l, s.color.a, s.percentage]
+                    .map(|v| if v == 0.0 { 0u32 } else { v.to_bits() })
+            })
+            .collect()
+    }
+
+    pub(super) fn intern(stops: &[LinearColorStop]) -> Option<u32> {
+        let mut t = table();
+        let key = key(stops);
+        if let Some(&at) = t.index.get(&key) {
+            return Some(at);
+        }
+        if t.stops.len() + stops.len() > MAX_STOPS {
+            if !t.warned {
+                t.warned = true;
+                log::warn!(
+                    "gpui: gradient stop table is full ({MAX_STOPS} stops); new gradients fall back to first and last stops"
+                );
+            }
+            return None;
+        }
+        let at = t.stops.len() as u32;
+        t.stops.extend_from_slice(stops);
+        t.index.insert(key, at);
+        Some(at)
+    }
+
+    pub(super) fn read(offset: u32, count: u32) -> Vec<LinearColorStop> {
+        let t = table();
+        t.stops
+            .get(offset as usize..(offset + count) as usize)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// Number of stops currently stored in the global multi-stop gradient table.
+    pub fn gradient_table_len() -> usize {
+        table().stops.len()
+    }
+
+    /// Snapshot of all stops in the global multi-stop gradient table for GPU upload.
+    pub fn gradient_table() -> Vec<LinearColorStop> {
+        table().stops.clone()
+    }
+}
+
+pub use gradient_table::{gradient_table, gradient_table_len};
 
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -798,6 +890,9 @@ impl std::fmt::Debug for Background {
                 "LinearGradient({}, {:?}, {:?})",
                 self.gradient_angle_or_pattern_height, self.colors[0], self.colors[1]
             ),
+            BackgroundTag::RadialGradient => {
+                write!(f, "RadialGradient({:?}, {:?})", self.colors[0], self.colors[1])
+            }
             BackgroundTag::PatternSlash => write!(
                 f,
                 "PatternSlash({:?}, {})",
@@ -820,7 +915,9 @@ impl PartialEq for Background {
             solid,
             gradient_angle_or_pattern_height,
             colors,
-            pad,
+            stops,
+            stop_offset,
+            stop_alpha,
         } = self;
         *tag == other.tag
             && *color_space == other.color_space
@@ -828,7 +925,9 @@ impl PartialEq for Background {
             && canonical_float_bits(*gradient_angle_or_pattern_height)
                 == canonical_float_bits(other.gradient_angle_or_pattern_height)
             && *colors == other.colors
-            && *pad == other.pad
+            && *stops == other.stops
+            && *stop_offset == other.stop_offset
+            && canonical_float_bits(*stop_alpha) == canonical_float_bits(other.stop_alpha)
     }
 }
 
@@ -841,7 +940,9 @@ impl Default for Background {
             color_space: ColorSpace::default(),
             gradient_angle_or_pattern_height: 0.0,
             colors: [LinearColorStop::default(), LinearColorStop::default()],
-            pad: 0,
+            stops: 0,
+            stop_offset: 0,
+            stop_alpha: 1.0,
         }
     }
 }
@@ -903,31 +1004,87 @@ pub fn linear_gradient(
     }
 }
 
+/// Creates a two-stop radial gradient background, like CSS
+/// `radial-gradient(rx ry at x y, from, to)`.
+///
+/// `center` and `radii` are fractions of the element's size; the shader reads
+/// them from `solid` (`h, s` = center; `l, a` = radii).
+pub fn radial_gradient(
+    center: crate::Point<f32>,
+    radii: crate::Size<f32>,
+    from: impl Into<LinearColorStop>,
+    to: impl Into<LinearColorStop>,
+) -> Background {
+    Background {
+        tag: BackgroundTag::RadialGradient,
+        solid: Hsla {
+            h: center.x,
+            s: center.y,
+            l: radii.width.max(0.0001),
+            a: radii.height.max(0.0001),
+        },
+        colors: [from.into(), to.into()],
+        ..Default::default()
+    }
+}
+
 /// Creates a linear gradient background from an arbitrary sequence of stops.
-/// Stage 2 stores the first and last stops in `Background`'s 2-stop layout;
-/// Stage 3 adds the cross-renderer multi-stop gradient table across D3D11, Metal, and WGPU.
 pub fn linear_gradient_stops(
     angle: f32,
     stops: impl IntoIterator<Item = LinearColorStop>,
 ) -> Background {
-    let stops: Vec<LinearColorStop> = stops.into_iter().collect();
-    let (from, to) = match stops.as_slice() {
-        [] => (LinearColorStop::default(), LinearColorStop::default()),
-        [one] => (*one, LinearColorStop { percentage: 1.0, ..*one }),
-        [first, .., last] => (*first, *last),
-    };
-    linear_gradient(angle, from, to)
+    with_stops(
+        Background {
+            tag: BackgroundTag::LinearGradient,
+            gradient_angle_or_pattern_height: angle,
+            ..Default::default()
+        },
+        stops,
+    )
 }
 
 /// Creates a radial gradient background from an arbitrary sequence of stops.
-/// Stage 2 falls back to a 2-stop gradient keeping `Background`'s `#[repr(C)]` layout
-/// identical across renderers; Stage 3 adds cross-renderer radial gradients.
 pub fn radial_gradient_stops(
-    _center: crate::Point<f32>,
-    _radii: crate::Size<f32>,
+    center: crate::Point<f32>,
+    radii: crate::Size<f32>,
     stops: impl IntoIterator<Item = LinearColorStop>,
 ) -> Background {
-    linear_gradient_stops(180.0, stops)
+    let shape = Hsla {
+        h: center.x,
+        s: center.y,
+        l: radii.width.max(0.0001),
+        a: radii.height.max(0.0001),
+    };
+    with_stops(
+        Background {
+            tag: BackgroundTag::RadialGradient,
+            solid: shape,
+            ..Default::default()
+        },
+        stops,
+    )
+}
+
+fn with_stops(
+    mut background: Background,
+    stops: impl IntoIterator<Item = LinearColorStop>,
+) -> Background {
+    let stops: Vec<LinearColorStop> = stops.into_iter().collect();
+    match stops.as_slice() {
+        [] => debug_assert!(false, "a gradient needs at least one stop"),
+        [one] => background.colors = [*one, LinearColorStop { percentage: 1.0, ..*one }],
+        [from, to] => background.colors = [*from, *to],
+        [first, .., last] => {
+            background.colors = [*first, *last];
+            if !stops.iter().all(|s| s.color.is_transparent())
+                && let Some(at) = gradient_table::intern(&stops)
+            {
+                background.stops = stops.len() as u32;
+                background.stop_offset = at;
+            }
+        }
+    }
+    background
 }
 
 /// A color stop in a linear gradient.
@@ -991,19 +1148,68 @@ impl Background {
     /// Returns a new background color with the same hue, saturation, and lightness, but with a modified alpha value.
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
-        background.solid = background.solid.opacity(factor);
+        if self.tag != BackgroundTag::RadialGradient {
+            background.solid = background.solid.opacity(factor);
+        }
         background.colors = [
             self.colors[0].opacity(factor),
             self.colors[1].opacity(factor),
         ];
+        background.stop_alpha *= factor.clamp(0.0, 1.0);
         background
+    }
+
+    /// Returns this gradient's stops with its opacity applied.
+    pub fn gradient_stops(&self) -> Vec<LinearColorStop> {
+        if self.stops > 2 {
+            gradient_table::read(self.stop_offset, self.stops)
+                .into_iter()
+                .map(|s| s.opacity(self.stop_alpha))
+                .collect()
+        } else {
+            self.colors.to_vec()
+        }
+    }
+
+    /// Hash every rendering field of this background into `state`, normalizing
+    /// signed zero so identical colors always hash identically.
+    pub fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        let hash_f32 = |h: &mut H, v: f32| {
+            canonical_float_bits(v).hash(h);
+        };
+        (self.tag as u32).hash(state);
+        (self.color_space as u32).hash(state);
+        for v in [self.solid.h, self.solid.s, self.solid.l, self.solid.a] {
+            hash_f32(state, v);
+        }
+        hash_f32(state, self.gradient_angle_or_pattern_height);
+        for stop in &self.colors {
+            for v in [
+                stop.color.h,
+                stop.color.s,
+                stop.color.l,
+                stop.color.a,
+                stop.percentage,
+            ] {
+                hash_f32(state, v);
+            }
+        }
+        self.stops.hash(state);
+        self.stop_offset.hash(state);
+        hash_f32(state, self.stop_alpha);
     }
 
     /// Returns whether the background color is transparent.
     pub fn is_transparent(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+            BackgroundTag::LinearGradient | BackgroundTag::RadialGradient if self.stops > 2 => {
+                self.stop_alpha <= 0.0
+            }
+            BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => {
+                self.colors.iter().all(|c| c.color.is_transparent())
+            }
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
         }
@@ -1013,11 +1219,12 @@ impl Background {
 /// Grove: what the UI lab reads from a painted background.
 #[cfg(feature = "lab")]
 impl Background {
-    /// The background's kind: `solid`, `linear`, or `pattern`.
+    /// The background's kind: `solid`, `linear`, `radial`, or `pattern`.
     pub fn lab_kind(&self) -> &'static str {
         match self.tag {
             BackgroundTag::Solid => "solid",
             BackgroundTag::LinearGradient => "linear",
+            BackgroundTag::RadialGradient => "radial",
             BackgroundTag::PatternSlash | BackgroundTag::Checkerboard => "pattern",
         }
     }

@@ -56,6 +56,8 @@ struct Background {
     // 0u is Solid
     // 1u is LinearGradient
     // 2u is PatternSlash
+    // 3u is Checkerboard
+    // 4u is RadialGradient (center in solid.h/s, radii in solid.l/a)
     uint tag;
     // 0u is sRGB color
     // 1u is Oklab color
@@ -63,8 +65,12 @@ struct Background {
     Hsla solid;
     float gradient_angle_or_pattern_height;
     LinearColorStop colors[2];
-    uint pad;
+    uint stops;
+    uint stop_offset;
+    float stop_alpha;
 };
+
+StructuredBuffer<LinearColorStop> gradient_stops: register(t4);
 
 struct PreparedBackground {
     nointerpolation float4 color0: COLOR1;
@@ -315,12 +321,12 @@ PreparedBackground prepare_background(Background background) {
     output.tag = background.tag;
     output.color1 = float4(0.0, 0.0, 0.0, 0.0);
 
-    if (background.tag == 1) {
+    if (background.tag == 1u || background.tag == 4u) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
         output.color1 = hsla_to_rgba(background.colors[1].color);
         // Interpolating in Oklab means converting the endpoints once rather
         // than at every stop evaluation.
-        if (background.color_space == 1) {
+        if (background.color_space == 1u) {
             output.color0 = srgb_to_oklab(output.color0);
             output.color1 = srgb_to_oklab(output.color1);
         }
@@ -342,6 +348,82 @@ float dither_offset(float2 position) {
     return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+float table_stop_at(Background background, uint i) {
+    return gradient_stops[background.stop_offset + i].percentage;
+}
+
+float4 table_stop_color(Background background, uint i) {
+    float4 color = hsla_to_rgba(gradient_stops[background.stop_offset + i].color);
+    if (background.color_space == 1u) {
+        color = srgb_to_oklab(color);
+    }
+    return color;
+}
+
+// Interpolate in premultiplied alpha so transparent stops (`rgba(0, 0, 0, 0)`)
+// do not darken midpoints toward black (CSS Images 4).
+float4 lerp_premultiplied(float4 a, float4 b, float u) {
+    float4 premul = lerp(
+        float4(a.rgb * a.a, a.a),
+        float4(b.rgb * b.a, b.a),
+        u
+    );
+    return premul.a > 0.0
+        ? float4(premul.rgb / premul.a, premul.a)
+        : float4(0.0, 0.0, 0.0, 0.0);
+}
+
+float4 dither_gradient(float4 color, float2 position) {
+    if (color.a <= 0.0) {
+        return color;
+    }
+    float dither = dither_offset(position);
+    color.rgb += dither * 1.0 / 255.0;
+    if (color.a < 1.0) {
+        color.a += dither * 1.5 / 255.0;
+    }
+    return saturate(color);
+}
+
+float4 gradient_at(PreparedBackground prepared, Background background, float progress) {
+    float4 color;
+    if (background.stops <= 2u) {
+        float start = background.colors[0].percentage;
+        float end = background.colors[1].percentage;
+        float u = end > start
+            ? saturate((progress - start) / (end - start))
+            : step(start, progress);
+        color = lerp_premultiplied(prepared.color0, prepared.color1, u);
+    } else {
+        uint last = background.stops - 1u;
+        uint i = 0u;
+        [loop]
+        for (uint k = 1u; k < last; k++) {
+            if (progress < table_stop_at(background, k)) {
+                break;
+            }
+            i = k;
+        }
+        float start = table_stop_at(background, i);
+        float end = table_stop_at(background, i + 1u);
+        float u = end > start
+            ? saturate((progress - start) / (end - start))
+            : step(start, progress);
+        color = lerp_premultiplied(
+            table_stop_color(background, i),
+            table_stop_color(background, i + 1u),
+            u
+        );
+    }
+    if (background.color_space == 1u) {
+        color = oklab_to_srgb(color);
+    }
+    if (background.stops > 2u) {
+        color.a *= background.stop_alpha;
+    }
+    return color;
+}
+
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
                         float2 position) {
     float4 color = prepared.color0;
@@ -356,27 +438,19 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
                 * (M_PI_F / 180.0);
             float2 direction = float2(cos(radians), sin(radians));
             float extent = dot(abs(direction), bounds.size);
-            float t = 0.0;
+            float progress = 0.0;
             if (extent > 0.0) {
                 float2 center = bounds.origin + bounds.size * 0.5;
-                float progress = 0.5 + dot(position - center, direction) / extent;
-                float start = background.colors[0].percentage;
-                float end = background.colors[1].percentage;
-                if (end > start) {
-                    t = saturate((progress - start) / (end - start));
-                } else {
-                    t = step(start, progress);
-                }
+                progress = 0.5 + dot(position - center, direction) / extent;
             }
-            color = lerp(prepared.color0, prepared.color1, t);
-            if (background.color_space == 1) {
-                color = oklab_to_srgb(color);
-            }
-
-            // Dither to reduce banding in gradients (especially dark/alpha).
-            float dither = dither_offset(position);
-            color.rgb += dither * 1.0 / 255.0;
-            color.a   += dither * 1.5 / 255.0;
+            color = dither_gradient(gradient_at(prepared, background, progress), position);
+            break;
+        }
+        case 4: {
+            float2 center = bounds.origin + float2(background.solid.h, background.solid.s) * bounds.size;
+            float2 radii = float2(background.solid.l, background.solid.a) * bounds.size;
+            float progress = length((position - center) / radii);
+            color = dither_gradient(gradient_at(prepared, background, progress), position);
             break;
         }
         case 2: {
@@ -475,6 +549,8 @@ struct Quad {
     Hsla border_color;
     Corners corner_radii;
     Edges border_widths;
+    uint pad0;
+    uint pad1;
 };
 
 bool has_rounded_corners(Corners corner_radii) {

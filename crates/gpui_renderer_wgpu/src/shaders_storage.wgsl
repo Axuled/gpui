@@ -5,6 +5,12 @@
 // All buffers share `@group(1) @binding(0)` because each pipeline binds only the
 // buffer its own entry points read.
 
+@group(0) @binding(2) var<storage, read> b_gradient_stops: array<LinearColorStop>;
+
+fn load_gradient_stop(index: u32) -> LinearColorStop {
+    return b_gradient_stops[index];
+}
+
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;

@@ -52,7 +52,8 @@ struct PreparedBackground {
 PreparedBackground prepare_background(Background background);
 float dither_offset(float2 position);
 float4 background_color(PreparedBackground prepared, Background background,
-                        Bounds_ScaledPixels bounds, float2 position);
+                        Bounds_ScaledPixels bounds, float2 position,
+                        constant LinearColorStop *gradient_stops);
 bool has_rounded_corners(Corners_ScaledPixels corner_radii);
 bool has_border(Edges_ScaledPixels border_widths);
 bool is_shaped(Quad quad);
@@ -109,14 +110,17 @@ vertex QuadFragmentInput quad_vertex(
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
-                              [[buffer(QuadInputIndex_Quads)]]) {
+                              [[buffer(QuadInputIndex_Quads)]],
+                              constant LinearColorStop *gradient_stops
+                              [[buffer(GlobalInputIndex_GradientStops)]]) {
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return input.background.color0;
   }
 
   Quad quad = quads[input.quad_id];
   float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+                                       quad.bounds, input.position.xy,
+                                       gradient_stops);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
@@ -884,7 +888,9 @@ fragment float4 path_tile_fragment(
     PathTileFragmentInput input [[stage_in]],
     constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
-    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
+    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
+    constant LinearColorStop *gradient_stops
+    [[buffer(GlobalInputIndex_GradientStops)]]) {
   float2 center = floor(input.position.xy) + 0.5;
   if (input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
@@ -924,7 +930,8 @@ fragment float4 path_tile_fragment(
   }
 
   float4 color = background_color(input.background, paint.color,
-                                  paint.bounds, input.position.xy);
+                                  paint.bounds, input.position.xy,
+                                  gradient_stops);
   return float4(color.rgb, color.a * coverage);
 }
 
@@ -1250,7 +1257,7 @@ PreparedBackground prepare_background(Background background) {
   prepared.tag = background.tag;
   prepared.color1 = float4(0.0);
 
-  if (background.tag == 1u) {
+  if (background.tag == 1u || background.tag == 4u) {
     prepared.color0 = hsla_to_rgba(background.colors[0].color);
     prepared.color1 = hsla_to_rgba(background.colors[1].color);
     // Interpolating in Oklab means converting the endpoints once rather
@@ -1275,8 +1282,77 @@ float dither_offset(float2 position) {
   return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+float table_stop_at(Background background, uint i,
+                    constant LinearColorStop *gradient_stops) {
+  return gradient_stops[background.stop_offset + i].percentage;
+}
+
+float4 table_stop_color(Background background, uint i,
+                        constant LinearColorStop *gradient_stops) {
+  float4 color = hsla_to_rgba(gradient_stops[background.stop_offset + i].color);
+  if (background.color_space == 1u) {
+    color = srgb_to_oklab(color);
+  }
+  return color;
+}
+
+// Interpolate in premultiplied alpha so transparent stops (`rgba(0, 0, 0, 0)`)
+// do not darken midpoints toward black (CSS Images 4).
+float4 lerp_premultiplied(float4 a, float4 b, float u) {
+  float4 premul = mix(float4(a.rgb * a.a, a.a), float4(b.rgb * b.a, b.a), u);
+  return premul.a > 0.0 ? float4(premul.rgb / premul.a, premul.a) : float4(0.0);
+}
+
+float4 dither_gradient(float4 color, float2 position) {
+  if (color.a <= 0.0) {
+    return color;
+  }
+  float dither = dither_offset(position);
+  color.rgb += dither * 1.0 / 255.0;
+  if (color.a < 1.0) {
+    color.a += dither * 1.5 / 255.0;
+  }
+  return saturate(color);
+}
+
+float4 gradient_at(PreparedBackground prepared, Background background,
+                   float progress, constant LinearColorStop *gradient_stops) {
+  float4 color;
+  if (background.stops <= 2u) {
+    float start = background.colors[0].percentage;
+    float end = background.colors[1].percentage;
+    float u = end > start ? saturate((progress - start) / (end - start))
+                          : step(start, progress);
+    color = lerp_premultiplied(prepared.color0, prepared.color1, u);
+  } else {
+    uint last = background.stops - 1u;
+    uint i = 0u;
+    for (uint k = 1u; k < last; k++) {
+      if (progress < table_stop_at(background, k, gradient_stops)) {
+        break;
+      }
+      i = k;
+    }
+    float start = table_stop_at(background, i, gradient_stops);
+    float end = table_stop_at(background, i + 1u, gradient_stops);
+    float u = end > start ? saturate((progress - start) / (end - start))
+                          : step(start, progress);
+    color = lerp_premultiplied(
+        table_stop_color(background, i, gradient_stops),
+        table_stop_color(background, i + 1u, gradient_stops), u);
+  }
+  if (background.color_space == 1u) {
+    color = oklab_to_srgb(color);
+  }
+  if (background.stops > 2u) {
+    color.a *= background.stop_alpha;
+  }
+  return color;
+}
+
 float4 background_color(PreparedBackground prepared, Background background,
-                        Bounds_ScaledPixels bounds, float2 position) {
+                        Bounds_ScaledPixels bounds, float2 position,
+                        constant LinearColorStop *gradient_stops) {
   float4 color = prepared.color0;
   if (prepared.tag == 0u) {
     return color;
@@ -1292,27 +1368,24 @@ float4 background_color(PreparedBackground prepared, Background background,
                       (M_PI_F / 180.0);
       float2 direction = float2(cos(radians), sin(radians));
       float extent = dot(abs(direction), size);
-      float t = 0.0;
+      float progress = 0.0;
       if (extent > 0.0) {
         float2 center = origin + size * 0.5;
-        float progress = 0.5 + dot(position - center, direction) / extent;
-        float start = background.colors[0].percentage;
-        float end = background.colors[1].percentage;
-        if (end > start) {
-          t = saturate((progress - start) / (end - start));
-        } else {
-          t = step(start, progress);
-        }
+        progress = 0.5 + dot(position - center, direction) / extent;
       }
-      color = mix(prepared.color0, prepared.color1, t);
-      if (background.color_space == 1u) {
-        color = oklab_to_srgb(color);
-      }
-
-      // Dither to reduce banding in gradients (especially dark/alpha).
-      float dither = dither_offset(position);
-      color.rgb += dither * 1.0 / 255.0;
-      color.a += dither * 1.5 / 255.0;
+      color = dither_gradient(
+          gradient_at(prepared, background, progress, gradient_stops),
+          position);
+      break;
+    }
+    case 4: {
+      float2 center =
+          origin + float2(background.solid.h, background.solid.s) * size;
+      float2 radii = float2(background.solid.l, background.solid.a) * size;
+      float progress = length((position - center) / radii);
+      color = dither_gradient(
+          gradient_at(prepared, background, progress, gradient_stops),
+          position);
       break;
     }
     case 2: {

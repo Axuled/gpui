@@ -4,8 +4,8 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, LinearColorStop, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -141,6 +141,8 @@ pub struct MetalRenderer {
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    gradient_stops_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    gradient_stops_uploaded: usize,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     /// Offscreen render target reused across `render_scene` calls when
@@ -377,6 +379,12 @@ impl MetalRenderer {
         // SAFETY: The successful create call transfers ownership of this non-null cache.
         let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
 
+        let gradient_stops_buffer = Self::allocate_gradient_stops_buffer(
+            &device,
+            is_unified_memory,
+            &[LinearColorStop::default()],
+        )?;
+
         Ok(Self {
             device,
             layer,
@@ -399,6 +407,8 @@ impl MetalRenderer {
             depth_test_state,
             depth_texture: None,
             instance_buffer_pool,
+            gradient_stops_buffer,
+            gradient_stops_uploaded: 0,
             sprite_atlas,
             core_video_texture_cache,
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -752,8 +762,10 @@ impl MetalRenderer {
             },
         )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
+        self.sync_gradient_stops()?;
         // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments,
+        // and `gradient_stops_buffer` holds `LinearColorStop` elements for fragment shaders.
         unsafe {
             command_encoder.setVertexBytes_length_atIndex(
                 ptr::NonNull::from(&viewport_size).cast(),
@@ -764,6 +776,11 @@ impl MetalRenderer {
                 ptr::NonNull::from(&depth_scale).cast(),
                 mem::size_of_val(&depth_scale),
                 GlobalInputIndex::DepthScale as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&self.gradient_stops_buffer),
+                0,
+                GlobalInputIndex::GradientStops as usize,
             );
         }
 
@@ -849,6 +866,49 @@ impl MetalRenderer {
         command_encoder.endEncoding();
 
         Ok(command_buffer)
+    }
+
+    fn allocate_gradient_stops_buffer(
+        device: &ProtocolObject<dyn MTLDevice>,
+        is_unified_memory: bool,
+        stops: &[LinearColorStop],
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        let count = stops.len().max(1);
+        let byte_len = count * mem::size_of::<LinearColorStop>();
+        let options = if is_unified_memory {
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined
+        } else {
+            MTLResourceOptions::StorageModeManaged
+        };
+        let buffer = device
+            .newBufferWithLength_options(byte_len, options)
+            .with_context(|| format!("allocating {byte_len}-byte gradient stops buffer"))?;
+        if !stops.is_empty() {
+            // SAFETY: `buffer` has at least `stops.len() * size_of::<LinearColorStop>()` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    stops.as_ptr().cast::<u8>(),
+                    buffer.contents().as_ptr().cast::<u8>(),
+                    stops.len() * mem::size_of::<LinearColorStop>(),
+                );
+            }
+            if !is_unified_memory {
+                buffer.didModifyRange(NSRange::new(0, stops.len() * mem::size_of::<LinearColorStop>()));
+            }
+        }
+        Ok(buffer)
+    }
+
+    fn sync_gradient_stops(&mut self) -> Result<()> {
+        let table_len = gpui::gradient_table_len();
+        if table_len <= self.gradient_stops_uploaded {
+            return Ok(());
+        }
+        let stops = gpui::gradient_table();
+        self.gradient_stops_buffer =
+            Self::allocate_gradient_stops_buffer(&self.device, self.is_unified_memory, &stops)?;
+        self.gradient_stops_uploaded = stops.len();
+        Ok(())
     }
 
     fn depth_texture_matching(
@@ -1493,6 +1553,12 @@ impl InstanceBufferWriter {
         unified_memory: bool,
     ) -> Result<Self> {
         let current = pool.lock().acquire(device, unified_memory)?;
+        let gradient_stops_buffer = Self::allocate_gradient_stops_buffer(
+            &device,
+            is_unified_memory,
+            &[LinearColorStop::default()],
+        )?;
+
         Ok(Self {
             device: device.retain(),
             pool: pool.clone(),
@@ -1620,44 +1686,47 @@ impl InstanceBufferWriter {
 enum GlobalInputIndex {
     ViewportSize = 0,
     DepthScale = 1,
+    GradientStops = 2,
+    RoundedClips = 3,
+    TextStrokeFirmness = 4,
 }
 
 #[repr(C)]
 enum ShadowInputIndex {
-    Shadows = 2,
+    Shadows = 5,
 }
 
 #[repr(C)]
 enum QuadInputIndex {
-    Quads = 2,
-    QuadCount = 3,
+    Quads = 5,
+    QuadCount = 6,
 }
 
 #[repr(C)]
 enum UnderlineInputIndex {
-    Underlines = 2,
+    Underlines = 5,
 }
 
 #[repr(C)]
 enum SpriteInputIndex {
-    Sprites = 2,
-    AtlasTextureSize = 3,
-    AtlasTexture = 4,
+    Sprites = 5,
+    AtlasTextureSize = 6,
+    AtlasTexture = 7,
 }
 
 #[repr(C)]
 enum SurfaceInputIndex {
-    Surfaces = 2,
-    TextureSize = 3,
-    YTexture = 4,
-    CbCrTexture = 5,
+    Surfaces = 5,
+    TextureSize = 6,
+    YTexture = 7,
+    CbCrTexture = 8,
 }
 
 #[repr(C)]
 enum PathTileInputIndex {
-    Tiles = 2,
-    Curves = 3,
-    Paints = 4,
+    Tiles = 5,
+    Curves = 6,
+    Paints = 7,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

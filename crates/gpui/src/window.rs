@@ -5931,6 +5931,8 @@ impl Window {
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            pad0: 0,
+            pad1: 0,
         };
         self.insert_quad(quad);
     }
