@@ -317,6 +317,8 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
             content_mask: ContentMask { bounds },
             color: gpui::red(),
             transformation: TransformationMatrix::unit(),
+            rounded_clip: 0,
+            pad: 0,
         });
     }
     scene.finish();
@@ -473,8 +475,8 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         border_color: color,
         corner_radii: Corners::default(),
         border_widths: Edges::default(),
-        pad0: 0,
-        pad1: 0,
+        rounded_clip: 0,
+        pad: 0,
     }
 }
 
@@ -490,7 +492,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
     let mut scene = Scene::default();
     scene.insert_primitive(PolychromeSprite {
         order: 0,
-        pad: 0,
+        rounded_clip: 0,
         tile,
         grayscale: false.into(),
         opacity: 1.0,

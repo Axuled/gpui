@@ -3,7 +3,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuSpecs, LinearColorStop, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    RoundedClip, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -204,6 +205,7 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     gradient_stops: InstanceData,
+    rounded_clips: InstanceData,
     instance_data: InstanceData,
 }
 
@@ -218,6 +220,7 @@ struct WgpuRendererCore {
     gamma_offset: u64,
     gradient_stops_capacity: u64,
     gradient_stops_uploaded: usize,
+    rounded_clips_capacity: u64,
     instance_data_capacity: u64,
     max_instance_data_size: u64,
     instance_data_alignment: u64,
@@ -614,6 +617,24 @@ impl WgpuRendererCore {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: if uses_texture_instance_data {
+                            wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Uint,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            }
+                        } else {
+                            wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            }
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: if uses_texture_instance_data {
                             wgpu::BindingType::Texture {
@@ -1335,12 +1356,22 @@ impl WgpuRendererCore {
             initial_stops_bytes,
             max_texture_size,
         );
+        let initial_clips_bytes =
+            (16 * std::mem::size_of::<RoundedClip>() as u64).max(INSTANCE_TEXTURE_TEXEL_SIZE);
+        let (rounded_clips, rounded_clips_capacity) = Self::create_table_data(
+            &device,
+            "rounded_clips",
+            uses_texture_instance_data,
+            initial_clips_bytes,
+            max_texture_size,
+        );
         let globals_bind_group = Self::create_globals_bind_group(
             &device,
             &bind_group_layouts.globals,
             &globals_buffer,
             gamma_offset,
             &gradient_stops,
+            &rounded_clips,
         );
 
         Self {
@@ -1354,12 +1385,14 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 gradient_stops,
+                rounded_clips,
                 instance_data,
             },
             atlas,
             gamma_offset,
             gradient_stops_capacity,
             gradient_stops_uploaded: 0,
+            rounded_clips_capacity,
             instance_data_capacity,
             max_instance_data_size,
             instance_data_alignment,
@@ -1420,6 +1453,7 @@ impl WgpuRendererCore {
 
         self.atlas.before_frame();
         self.sync_gradient_stops();
+        self.sync_rounded_clips(&scene.rounded_clips);
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
@@ -2046,19 +2080,23 @@ impl WgpuRendererCore {
         }
     }
 
+    fn table_binding_resource(data: &InstanceData) -> wgpu::BindingResource<'_> {
+        match data {
+            InstanceData::Storage(buffer) => buffer.as_entire_binding(),
+            InstanceData::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
+        }
+    }
+
     fn create_globals_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         globals_buffer: &wgpu::Buffer,
         gamma_offset: u64,
         gradient_stops: &InstanceData,
+        rounded_clips: &InstanceData,
     ) -> wgpu::BindGroup {
         let globals_size = std::mem::size_of::<GlobalParams>() as u64;
         let gamma_size = std::mem::size_of::<GammaParams>() as u64;
-        let gradient_resource = match gradient_stops {
-            InstanceData::Storage(buffer) => buffer.as_entire_binding(),
-            InstanceData::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
-        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals_bind_group"),
             layout,
@@ -2081,7 +2119,11 @@ impl WgpuRendererCore {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: gradient_resource,
+                    resource: Self::table_binding_resource(gradient_stops),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: Self::table_binding_resource(rounded_clips),
                 },
             ],
         })
@@ -2112,6 +2154,7 @@ impl WgpuRendererCore {
                 &self.resources.globals_buffer,
                 self.gamma_offset,
                 &self.resources.gradient_stops,
+                &self.resources.rounded_clips,
             );
         }
         match &self.resources.gradient_stops {
@@ -2124,6 +2167,43 @@ impl WgpuRendererCore {
             } => Self::write_texture_bytes(&self.resources.queue, texture, *width, *height, 0, data),
         }
         self.gradient_stops_uploaded = stops.len();
+    }
+
+    fn sync_rounded_clips(&mut self, clips: &[RoundedClip]) {
+        if clips.is_empty() {
+            return;
+        }
+        let data = unsafe { Self::instance_bytes(clips) };
+        let needed = data.len() as u64;
+        if needed > self.rounded_clips_capacity {
+            let new_capacity = needed.max(self.rounded_clips_capacity * 2);
+            let (new_data, cap) = Self::create_table_data(
+                &self.resources.device,
+                "rounded_clips",
+                self.uses_texture_instance_data,
+                new_capacity,
+                self.max_texture_size,
+            );
+            self.resources.rounded_clips = new_data;
+            self.rounded_clips_capacity = cap;
+            self.resources.globals_bind_group = Self::create_globals_bind_group(
+                &self.resources.device,
+                &self.resources.bind_group_layouts.globals,
+                &self.resources.globals_buffer,
+                self.gamma_offset,
+                &self.resources.gradient_stops,
+                &self.resources.rounded_clips,
+            );
+        }
+        match &self.resources.rounded_clips {
+            InstanceData::Storage(buffer) => self.resources.queue.write_buffer(buffer, 0, data),
+            InstanceData::Texture {
+                texture,
+                width,
+                height,
+                ..
+            } => Self::write_texture_bytes(&self.resources.queue, texture, *width, *height, 0, data),
+        }
     }
 
     fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
@@ -3062,8 +3142,8 @@ mod tests {
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
-            pad0: 0,
-            pad1: 0,
+            rounded_clip: 0,
+            pad: 0,
         }
     }
 
@@ -3200,10 +3280,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
         assert_eq!(std::mem::size_of::<PathPaint>(), 30 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Underline>(), 18 * 4);
+        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 30 * 4);
+        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 30 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<RoundedClip>(), 12 * 4);
     }
 
     #[test]
@@ -3273,8 +3354,8 @@ mod tests {
                 bottom: 32.0.into(),
                 left: 33.0.into(),
             },
-            pad0: 0,
-            pad1: 0,
+            rounded_clip: 0,
+            pad: 0,
         };
 
         let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };

@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, LinearColorStop, MonochromeSprite, PaintSurface,
     PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
-    quad_depth_scale,
+    Quad, RoundedClip, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -158,6 +158,7 @@ struct DirectXRenderPipelines {
     path_paints: StructuredBuffer<PathPaint>,
     gradient_stops: StructuredBuffer<LinearColorStop>,
     gradient_stops_uploaded: usize,
+    rounded_clips: StructuredBuffer<RoundedClip>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -767,14 +768,24 @@ impl D3D11Renderer {
                 .write(&devices.device, &devices.device_context, &stops)?;
             self.pipelines.gradient_stops_uploaded = stops.len();
         }
-        let gradient_views = [self.pipelines.gradient_stops.view.clone()];
+        if !scene.rounded_clips.is_empty() {
+            self.pipelines.rounded_clips.write(
+                &devices.device,
+                &devices.device_context,
+                &scene.rounded_clips,
+            )?;
+        }
+        let shared_views = [
+            self.pipelines.gradient_stops.view.clone(),
+            self.pipelines.rounded_clips.view.clone(),
+        ];
         unsafe {
             devices
                 .device_context
-                .VSSetShaderResources(4, Some(&gradient_views));
+                .VSSetShaderResources(4, Some(&shared_views));
             devices
                 .device_context
-                .PSSetShaderResources(4, Some(&gradient_views));
+                .PSSetShaderResources(4, Some(&shared_views));
         }
 
         if !scene.shadows.is_empty() {
@@ -1149,6 +1160,7 @@ impl DirectXRenderPipelines {
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
         let gradient_stops = StructuredBuffer::new(device, "gradient_stops", 64)?;
+        let rounded_clips = StructuredBuffer::new(device, "rounded_clips", 16)?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -1188,6 +1200,7 @@ impl DirectXRenderPipelines {
             path_paints,
             gradient_stops,
             gradient_stops_uploaded: 0,
+            rounded_clips,
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,

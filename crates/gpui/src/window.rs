@@ -902,6 +902,7 @@ pub(crate) struct DeferredDraw {
     /// Grove (Patch 117): enclosing hitboxes and hover groups at defer time.
     hitbox_stack: SmallVec<[HitboxId; 8]>,
     hover_groups: SmallVec<[(SharedString, HitboxId, bool); 2]>,
+    rounded_clips: SmallVec<[(Bounds<ScaledPixels>, Corners<ScaledPixels>); 2]>,
 }
 
 pub(crate) struct ElementStateSlot {
@@ -1059,6 +1060,28 @@ impl Frame {
             self.scene.pop_layer();
         } else {
             self.records.pop_layer();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_rounded_clip(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        corner_radii: Corners<ScaledPixels>,
+    ) {
+        if self.records.is_at_root() {
+            self.scene.push_active_rounded_clip(bounds, corner_radii);
+        } else {
+            self.records.push_rounded_clip(bounds, corner_radii);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_rounded_clip(&mut self) {
+        if self.records.is_at_root() {
+            self.scene.pop_active_rounded_clip();
+        } else {
+            self.records.pop_rounded_clip();
         }
     }
 
@@ -1402,6 +1425,7 @@ pub struct Window {
     pub(crate) text_selection: crate::text_selection::TextSelectionWindowState,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, HitboxId, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
+    rounded_clip_stack: SmallVec<[(Bounds<ScaledPixels>, Corners<ScaledPixels>); 4]>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2595,6 +2619,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            rounded_clip_stack: SmallVec::new(),
             element_opacity: 1.0,
             element_transform: None,
             scroll_cull_rect: None,
@@ -3955,6 +3980,8 @@ impl Window {
                 .opacity(self.element_opacity()),
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
+            rounded_clip: 0,
+            pad: 0,
         }
     }
 
@@ -4918,7 +4945,15 @@ impl Window {
                 .expect("prepainted deferred draw must have a record");
 
             if let Some(mut element) = element {
-                let (parent_node, current_view, content_mask, rem_size, hitbox_stack, hover_groups) = {
+                let (
+                    parent_node,
+                    current_view,
+                    content_mask,
+                    rem_size,
+                    hitbox_stack,
+                    hover_groups,
+                    rounded_clips,
+                ) = {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -4929,6 +4964,7 @@ impl Window {
                         deferred_draw.rem_size,
                         deferred_draw.hitbox_stack.clone(),
                         deferred_draw.hover_groups.clone(),
+                        deferred_draw.rounded_clips.clone(),
                     )
                 };
                 self.rendered_frame
@@ -4944,8 +4980,10 @@ impl Window {
                             |window, cx| {
                                 window.with_rendered_view(current_view, |window| {
                                     window.with_content_mask(content_mask, |window| {
-                                        window.with_rem_size(Some(rem_size), |window| {
-                                            element.paint(window, cx);
+                                        window.with_rounded_clips(&rounded_clips, |window| {
+                                            window.with_rem_size(Some(rem_size), |window| {
+                                                element.paint(window, cx);
+                                            });
                                         });
                                     });
                                 });
@@ -5696,6 +5734,11 @@ impl Window {
                 .iter()
                 .map(|(name, id, _, contains_mouse)| (name.clone(), *id, *contains_mouse))
                 .collect(),
+            rounded_clips: if content_mask.is_some() {
+                self.rounded_clip_stack.iter().copied().collect()
+            } else {
+                SmallVec::new()
+            },
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
         self.rendered_frame.active_deferred_draws.push(draw_id);
@@ -5793,7 +5836,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
-                pad: 0,
+                rounded_clip: 0,
             });
         }
     }
@@ -5842,7 +5885,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
-                pad: 0,
+                rounded_clip: 0,
             });
         }
     }
@@ -5900,28 +5943,95 @@ impl Window {
     /// Use `Corners::clamp_radii_for_quad_size` if the radii should fit within the bounds.
     /// Radii that fit within the bounds also fit within the painted quad after its edges are
     /// rounded to device pixels.
+    pub(crate) fn with_rounded_clip_geometry<R>(
+        &mut self,
+        clip: Option<(Bounds<ScaledPixels>, Corners<ScaledPixels>)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if let Some(clip) = clip {
+            self.rounded_clip_stack.push(clip);
+            let result = f(self);
+            self.rounded_clip_stack.pop();
+            result
+        } else {
+            f(self)
+        }
+    }
+
+    pub(crate) fn with_rounded_clip<R>(
+        &mut self,
+        clip: Option<(Bounds<ScaledPixels>, Corners<ScaledPixels>)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if let Some((bounds, corner_radii)) = clip {
+            self.rendered_frame.push_rounded_clip(bounds, corner_radii);
+            self.rounded_clip_stack.push((bounds, corner_radii));
+            let result = f(self);
+            self.rounded_clip_stack.pop();
+            self.rendered_frame.pop_rounded_clip();
+            result
+        } else {
+            f(self)
+        }
+    }
+
+    fn with_rounded_clips<R>(
+        &mut self,
+        clips: &[(Bounds<ScaledPixels>, Corners<ScaledPixels>)],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if clips.is_empty() {
+            return f(self);
+        }
+        let start = self.rounded_clip_stack.len();
+        for &(bounds, corner_radii) in clips {
+            self.rendered_frame.push_rounded_clip(bounds, corner_radii);
+            self.rounded_clip_stack.push((bounds, corner_radii));
+        }
+        let result = f(self);
+        self.rounded_clip_stack.truncate(start);
+        for _ in clips {
+            self.rendered_frame.pop_rounded_clip();
+        }
+        result
+    }
+
+    pub(crate) fn snapped_quad_geometry(
+        &self,
+        bounds: Bounds<Pixels>,
+        border_widths: Edges<Pixels>,
+        corner_radii: Corners<Pixels>,
+    ) -> (
+        Bounds<ScaledPixels>,
+        Edges<ScaledPixels>,
+        Corners<ScaledPixels>,
+    ) {
+        let scale_factor = self.scale_factor();
+        let xf = self.xf_scale();
+        let quad_bounds = self.xf_bounds(bounds);
+        let quad_borders = border_widths.map(|w| *w * xf);
+        let quad_radii = corner_radii.map(|r| *r * xf);
+        if self.exact_geometry || self.element_transform.is_some() {
+            (
+                quad_bounds.scale(scale_factor),
+                quad_borders.scale(scale_factor),
+                quad_radii.scale(scale_factor),
+            )
+        } else {
+            let bounds = self.snap_bounds(quad_bounds);
+            let borders = self.snap_border_widths(quad_borders);
+            let radii = self.snap_corner_radii(quad_radii, quad_bounds.size, bounds.size);
+            (bounds, borders, radii)
+        }
+    }
+
+    /// Paint the given `PaintQuad` into the scene for the next frame at the current z-index.
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
         let opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
-        let xf = self.xf_scale();
-        let quad_bounds = self.xf_bounds(quad.bounds);
-        let quad_borders = quad.border_widths.map(|w| *w * xf);
-        let quad_radii = quad.corner_radii.map(|r| *r * xf);
         let (snapped_bounds, snapped_border_widths, corner_radii) =
-            if self.exact_geometry || self.element_transform.is_some() {
-                (
-                    quad_bounds.scale(scale_factor),
-                    quad_borders.scale(scale_factor),
-                    quad_radii.scale(scale_factor),
-                )
-            } else {
-                let bounds = self.snap_bounds(quad_bounds);
-                let borders = self.snap_border_widths(quad_borders);
-                let radii = self.snap_corner_radii(quad_radii, quad_bounds.size, bounds.size);
-                (bounds, borders, radii)
-            };
+            self.snapped_quad_geometry(quad.bounds, quad.border_widths, quad.corner_radii);
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
@@ -5931,8 +6041,8 @@ impl Window {
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
-            pad0: 0,
-            pad1: 0,
+            rounded_clip: 0,
+            pad: 0,
         };
         self.insert_quad(quad);
     }
@@ -6097,6 +6207,8 @@ impl Window {
             thickness: self.snap_stroke(height),
             color: style.color.unwrap_or_default().opacity(opacity),
             wavy: false.into(),
+            rounded_clip: 0,
+            pad: 0,
         });
     }
 
@@ -6221,6 +6333,8 @@ impl Window {
                     color: state.color,
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    rounded_clip: 0,
+                    pad2: 0,
                 });
             } else {
                 self.rendered_frame.insert_primitive(MonochromeSprite {
@@ -6231,6 +6345,8 @@ impl Window {
                     color: state.color,
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    rounded_clip: 0,
+                    pad: 0,
                 });
             }
         }
@@ -6295,7 +6411,7 @@ impl Window {
             let bounds = self.xf_device(bounds);
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                rounded_clip: 0,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -6388,6 +6504,8 @@ impl Window {
             color: color.opacity(element_opacity),
             tile: entry.tile,
             transformation,
+            rounded_clip: 0,
+            pad: 0,
         };
         match animation {
             Some(animation) => self
@@ -6505,7 +6623,7 @@ impl Window {
 
         self.rendered_frame.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            rounded_clip: 0,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

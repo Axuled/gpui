@@ -1,5 +1,32 @@
 @group(0) @binding(2) var t_gradient_stops: texture_2d<u32>;
+@group(0) @binding(3) var t_rounded_clips: texture_2d<u32>;
 @group(1) @binding(0) var t_instances: texture_2d<u32>;
+
+fn fetch_rounded_clip_texel(texel_index: u32, width: u32) -> vec4<u32> {
+    let coordinate = vec2<i32>(
+        i32(texel_index % width),
+        i32(texel_index / width),
+    );
+    return textureLoad(t_rounded_clips, coordinate, 0);
+}
+
+fn load_rounded_clip(index: u32) -> RoundedClip {
+    let width = textureDimensions(t_rounded_clips).x;
+    let base = index * 3u;
+    let t0 = fetch_rounded_clip_texel(base, width);
+    let t1 = fetch_rounded_clip_texel(base + 1u, width);
+    let t2 = fetch_rounded_clip_texel(base + 2u, width);
+    let v0 = bitcast<vec4<f32>>(t0);
+    let v1 = bitcast<vec4<f32>>(t1);
+    return RoundedClip(
+        Bounds(v0.xy, v0.zw),
+        Corners(v1.x, v1.y, v1.z, v1.w),
+        t2.x,
+        t2.y,
+        t2.z,
+        t2.w,
+    );
+}
 
 fn fetch_gradient_stop_word(word_index: u32, width: u32) -> u32 {
     let texel_index = word_index / 4u;
@@ -278,7 +305,7 @@ fn load_path_paint(index: u32) -> PathPaint {
 }
 
 fn load_underline(instance_id: u32) -> Underline {
-    var cursor = instance_cursor(instance_id * 16u);
+    var cursor = instance_cursor(instance_id * 18u);
     return Underline(
         read_word(&cursor),
         read_f32(&cursor),
@@ -287,11 +314,13 @@ fn load_underline(instance_id: u32) -> Underline {
         read_hsla(&cursor),
         read_f32(&cursor),
         read_word(&cursor),
+        read_word(&cursor),
+        read_word(&cursor),
     );
 }
 
 fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
-    var cursor = instance_cursor(instance_id * 28u);
+    var cursor = instance_cursor(instance_id * 30u);
     return MonochromeSprite(
         read_word(&cursor),
         read_word(&cursor),
@@ -300,6 +329,8 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
         read_bounds(&cursor),
         read_hsla(&cursor),
         read_transformation(&cursor),
+        read_word(&cursor),
+        read_word(&cursor),
     );
 }
 

@@ -89,6 +89,83 @@ impl Style {
         }
     }
 
+    /// Returns the inner padding-box bounds and corner radii (in device pixels) for an
+    /// overflow-clipped container with non-zero corner radii, matching `paint_quad`'s snapping
+    /// so children never bleed square corners past rounded borders.
+    pub(crate) fn rounded_clip(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Option<(Bounds<crate::ScaledPixels>, crate::Corners<crate::ScaledPixels>)> {
+        use crate::{Corners, Overflow, ScaledPixels, point, px, size};
+        if self.overflow.x == Overflow::Visible && self.overflow.y == Overflow::Visible {
+            return None;
+        }
+        let rem_size = window.rem_size();
+        let outer_radii = self
+            .corner_radii
+            .to_pixels(rem_size)
+            .clamp_radii_for_quad_size(bounds.size);
+        let has_radius = outer_radii.top_left > px(0.)
+            || outer_radii.top_right > px(0.)
+            || outer_radii.bottom_right > px(0.)
+            || outer_radii.bottom_left > px(0.);
+        if !has_radius {
+            return None;
+        }
+        let border_widths = if self.is_border_visible() {
+            self.border_widths.to_pixels(rem_size)
+        } else {
+            Edges::default()
+        };
+        let (snapped_bounds, snapped_borders, scaled_outer) =
+            window.snapped_quad_geometry(bounds, border_widths, outer_radii);
+        let inner_w = (snapped_bounds.size.width.0
+            - snapped_borders.left.0
+            - snapped_borders.right.0)
+            .max(0.0);
+        let inner_h = (snapped_bounds.size.height.0
+            - snapped_borders.top.0
+            - snapped_borders.bottom.0)
+            .max(0.0);
+        if inner_w <= 0.0 || inner_h <= 0.0 {
+            return None;
+        }
+        let inner_bounds = Bounds {
+            origin: point(
+                ScaledPixels(snapped_bounds.origin.x.0 + snapped_borders.left.0),
+                ScaledPixels(snapped_bounds.origin.y.0 + snapped_borders.top.0),
+            ),
+            size: size(ScaledPixels(inner_w), ScaledPixels(inner_h)),
+        };
+        let inner_radii = Corners {
+            top_left: ScaledPixels(
+                (scaled_outer.top_left.0 - snapped_borders.left.0.max(snapped_borders.top.0))
+                    .max(0.0),
+            ),
+            top_right: ScaledPixels(
+                (scaled_outer.top_right.0 - snapped_borders.right.0.max(snapped_borders.top.0))
+                    .max(0.0),
+            ),
+            bottom_right: ScaledPixels(
+                (scaled_outer.bottom_right.0
+                    - snapped_borders.right.0.max(snapped_borders.bottom.0))
+                .max(0.0),
+            ),
+            bottom_left: ScaledPixels(
+                (scaled_outer.bottom_left.0
+                    - snapped_borders.left.0.max(snapped_borders.bottom.0))
+                .max(0.0),
+            ),
+        }
+        .clamp_radii_for_quad_size(inner_bounds.size);
+        let has_inner_radius = inner_radii.top_left.0 > 0.0
+            || inner_radii.top_right.0 > 0.0
+            || inner_radii.bottom_right.0 > 0.0
+            || inner_radii.bottom_left.0 > 0.0;
+        has_inner_radius.then_some((inner_bounds, inner_radii))
+    }
+
     fn is_border_visible(&self) -> bool {
         self.border_color
             .is_some_and(|color| !color.is_transparent())

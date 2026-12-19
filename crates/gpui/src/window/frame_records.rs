@@ -818,6 +818,32 @@ impl FrameRecords {
             .push(PaintOperation::EndLayer);
     }
 
+    pub(crate) fn push_rounded_clip(
+        &mut self,
+        bounds: crate::Bounds<crate::ScaledPixels>,
+        corner_radii: crate::Corners<crate::ScaledPixels>,
+    ) {
+        let current = self.current;
+        if let Some((record_id, outer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            outer.invalidate();
+        }
+        self.records[current]
+            .paint_operations
+            .push(PaintOperation::PushRoundedClip {
+                bounds,
+                corner_radii,
+            });
+    }
+
+    pub(crate) fn pop_rounded_clip(&mut self) {
+        let current = self.current;
+        self.records[current]
+            .paint_operations
+            .push(PaintOperation::PopRoundedClip);
+    }
+
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let primitive = primitive.into();
         let clipped_bounds = primitive.clipped_bounds();

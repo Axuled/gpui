@@ -782,6 +782,11 @@ impl MetalRenderer {
                 0,
                 GlobalInputIndex::GradientStops as usize,
             );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.rounded_clips.buffer),
+                instance_bindings.rounded_clips.offset,
+                GlobalInputIndex::RoundedClips as usize,
+            );
         }
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
@@ -1506,6 +1511,7 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
+    rounded_clips: InstanceBinding,
 }
 
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
@@ -1515,6 +1521,11 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     for path in &scene.paths {
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
+    let rounded_clips = if scene.rounded_clips.is_empty() {
+        writer.write(&[gpui::RoundedClip::default()])?
+    } else {
+        writer.write(&scene.rounded_clips)?
+    };
     Ok(InstanceBindings {
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
@@ -1534,6 +1545,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 content_mask: native_view.content_mask,
             }
         }))?,
+        rounded_clips,
     })
 }
 
@@ -1553,12 +1565,6 @@ impl InstanceBufferWriter {
         unified_memory: bool,
     ) -> Result<Self> {
         let current = pool.lock().acquire(device, unified_memory)?;
-        let gradient_stops_buffer = Self::allocate_gradient_stops_buffer(
-            &device,
-            is_unified_memory,
-            &[LinearColorStop::default()],
-        )?;
-
         Ok(Self {
             device: device.retain(),
             pool: pool.clone(),

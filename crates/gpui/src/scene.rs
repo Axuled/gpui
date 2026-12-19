@@ -76,6 +76,22 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// A rounded-rectangle clip mask evaluated via SDF in fragment shaders.
+/// `parent` is a 1-based index into `Scene::rounded_clips` (`0` = none),
+/// forming a chain for nested rounded overflow-clipped containers.
+#[derive(Default, Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
+pub struct RoundedClip {
+    /// Snapped inner padding-box bounds in device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Snapped inner corner radii in device pixels.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// 1-based index of the enclosing clip (`0` = none).
+    pub parent: u32,
+    /// Padding to 48 bytes (12 words = 3 WebGL texels).
+    pub _pad: [u32; 3],
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -96,6 +112,9 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    /// Per-frame rounded clip masks referenced by 1-based `rounded_clip` IDs.
+    pub rounded_clips: Vec<RoundedClip>,
+    rounded_clip_stack: Vec<u32>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
@@ -118,7 +137,39 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.rounded_clips.clear();
+        self.rounded_clip_stack.clear();
         self.animations.clear();
+    }
+
+    /// Appends a rounded clip mask to this scene and returns its 1-based ID.
+    pub fn push_rounded_clip(&mut self, clip: RoundedClip) -> u32 {
+        self.rounded_clips.push(clip);
+        self.rounded_clips.len() as u32
+    }
+
+    pub(crate) fn push_active_rounded_clip(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        corner_radii: Corners<ScaledPixels>,
+    ) {
+        let parent = self.current_rounded_clip();
+        let id = self.push_rounded_clip(RoundedClip {
+            bounds,
+            corner_radii,
+            parent,
+            _pad: [0; 3],
+        });
+        self.rounded_clip_stack.push(id);
+    }
+
+    pub(crate) fn pop_active_rounded_clip(&mut self) {
+        self.rounded_clip_stack.pop();
+    }
+
+    #[inline]
+    fn current_rounded_clip(&self) -> u32 {
+        self.rounded_clip_stack.last().copied().unwrap_or(0)
     }
 
     /// How long the window may wait between presents of this scene while only
@@ -266,13 +317,18 @@ impl Scene {
                 .push((native_view.id, native_view.hitbox_id));
         }
         if let Some(&layer) = self.layer_stack.last() {
+            let active_clip = self.current_rounded_clip();
+            let mut owned = primitive.into_owned();
+            if active_clip != 0 && owned.rounded_clip() == 0 {
+                owned.set_rounded_clip(active_clip);
+            }
             let layer = &mut self.layers[layer];
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
             let index = self.layer_primitives.len();
-            self.layer_primitives.push(primitive.into_owned());
+            self.layer_primitives.push(owned);
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
                 _ => layer.primitives.push(index..index + 1),
@@ -288,27 +344,45 @@ impl Scene {
 
     #[inline]
     fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
+        let active_clip = self.current_rounded_clip();
+        let resolve_clip = |existing: u32| if existing != 0 { existing } else { active_clip };
         match primitive {
-            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            Primitive::Shadow(shadow) => self.shadows.push(Shadow {
+                order,
+                rounded_clip: resolve_clip(shadow.rounded_clip),
+                ..*shadow
+            }),
+            Primitive::Quad(quad) => self.quads.push(Quad {
+                order,
+                rounded_clip: resolve_clip(quad.rounded_clip),
+                ..*quad
+            }),
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
+                path.paint.rounded_clip = resolve_clip(path.paint.rounded_clip);
                 self.paths.push(path);
             }
             Primitive::Underline(underline) => self.underlines.push(Underline {
                 order,
+                rounded_clip: resolve_clip(underline.rounded_clip),
                 ..*underline
             }),
-            Primitive::MonochromeSprite(sprite) => self
-                .monochrome_sprites
-                .push(MonochromeSprite { order, ..*sprite }),
-            Primitive::SubpixelSprite(sprite) => self
-                .subpixel_sprites
-                .push(SubpixelSprite { order, ..*sprite }),
-            Primitive::PolychromeSprite(sprite) => self
-                .polychrome_sprites
-                .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::MonochromeSprite(sprite) => self.monochrome_sprites.push(MonochromeSprite {
+                order,
+                rounded_clip: resolve_clip(sprite.rounded_clip),
+                ..*sprite
+            }),
+            Primitive::SubpixelSprite(sprite) => self.subpixel_sprites.push(SubpixelSprite {
+                order,
+                rounded_clip: resolve_clip(sprite.rounded_clip),
+                ..*sprite
+            }),
+            Primitive::PolychromeSprite(sprite) => self.polychrome_sprites.push(PolychromeSprite {
+                order,
+                rounded_clip: resolve_clip(sprite.rounded_clip),
+                ..*sprite
+            }),
             Primitive::Surface(surface) => {
                 let mut surface = surface.clone();
                 surface.order = order;
@@ -364,6 +438,24 @@ impl Scene {
                 }
                 PaintOperation::EndLayer => {
                     self.pop_layer();
+                    operations = rest;
+                }
+                PaintOperation::PushRoundedClip {
+                    bounds,
+                    corner_radii,
+                } => {
+                    let parent = self.current_rounded_clip();
+                    let id = self.push_rounded_clip(RoundedClip {
+                        bounds: *bounds,
+                        corner_radii: *corner_radii,
+                        parent,
+                        _pad: [0; 3],
+                    });
+                    self.rounded_clip_stack.push(id);
+                    operations = rest;
+                }
+                PaintOperation::PopRoundedClip => {
+                    self.rounded_clip_stack.pop();
                     operations = rest;
                 }
                 PaintOperation::Child(child) => {
@@ -580,6 +672,11 @@ pub(crate) enum PaintOperation<C = ()> {
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
+    PushRoundedClip {
+        bounds: Bounds<ScaledPixels>,
+        corner_radii: Corners<ScaledPixels>,
+    },
+    PopRoundedClip,
     Child(C),
 }
 
@@ -671,6 +768,32 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    pub(crate) fn rounded_clip(&self) -> u32 {
+        match self {
+            Primitive::Shadow(shadow) => shadow.rounded_clip,
+            Primitive::Quad(quad) => quad.rounded_clip,
+            Primitive::Path(path) => path.paint.rounded_clip,
+            Primitive::Underline(underline) => underline.rounded_clip,
+            Primitive::MonochromeSprite(sprite) => sprite.rounded_clip,
+            Primitive::SubpixelSprite(sprite) => sprite.rounded_clip,
+            Primitive::PolychromeSprite(sprite) => sprite.rounded_clip,
+            Primitive::Surface(_) | Primitive::NativeView(_) => 0,
+        }
+    }
+
+    pub(crate) fn set_rounded_clip(&mut self, clip_id: u32) {
+        match self {
+            Primitive::Shadow(shadow) => shadow.rounded_clip = clip_id,
+            Primitive::Quad(quad) => quad.rounded_clip = clip_id,
+            Primitive::Path(path) => path.paint.rounded_clip = clip_id,
+            Primitive::Underline(underline) => underline.rounded_clip = clip_id,
+            Primitive::MonochromeSprite(sprite) => sprite.rounded_clip = clip_id,
+            Primitive::SubpixelSprite(sprite) => sprite.rounded_clip = clip_id,
+            Primitive::PolychromeSprite(sprite) => sprite.rounded_clip = clip_id,
+            Primitive::Surface(_) | Primitive::NativeView(_) => {}
+        }
+    }
+
     fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
@@ -1046,8 +1169,8 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
-    pub pad0: u32,
-    pub pad1: u32,
+    pub rounded_clip: u32,
+    pub pad: u32,
 }
 
 impl From<Quad> for Primitive {
@@ -1071,6 +1194,8 @@ pub struct Underline {
     pub color: Hsla,
     pub thickness: ScaledPixels,
     pub wavy: PaddedBool32,
+    pub rounded_clip: u32,
+    pub pad: u32,
 }
 
 impl From<Underline> for Primitive {
@@ -1093,7 +1218,7 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    pub rounded_clip: u32,
 }
 
 impl From<Shadow> for Primitive {
@@ -1124,6 +1249,8 @@ pub struct MonochromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    pub rounded_clip: u32,
+    pub pad: u32,
 }
 
 /// Refers to an animation of the scene a sprite is inserted into.
@@ -1189,6 +1316,8 @@ pub struct SubpixelSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    pub rounded_clip: u32,
+    pub pad2: u32,
 }
 
 impl From<SubpixelSprite> for Primitive {
@@ -1202,7 +1331,7 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    pub rounded_clip: u32,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
@@ -1307,7 +1436,7 @@ pub struct PathPaint {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Background,
     pub even_odd: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    pub rounded_clip: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1337,7 +1466,7 @@ impl PaintedPath {
             content_mask,
             color,
             even_odd: path.even_odd().into(),
-            pad: 0,
+            rounded_clip: 0,
         };
         Self {
             order: 0,
@@ -1412,6 +1541,8 @@ mod tests {
             color: Hsla::default(),
             thickness: ScaledPixels(1.),
             wavy: false.into(),
+            rounded_clip: 0,
+            pad: 0,
         }
     }
 
@@ -1679,5 +1810,46 @@ mod tests {
         assert_eq!(nested.quads.len(), direct.quads.len());
         assert_eq!(nested.underlines.len(), direct.underlines.len());
         assert_eq!(nested.native_views.len(), direct.native_views.len());
+    }
+
+    #[test]
+    fn rounded_clip_replay_preserves_chain_without_growth() {
+        let outer_bounds = square(10.0);
+        let outer_radii = Corners::all(ScaledPixels(16.0));
+        let inner_bounds = square(20.0);
+        let inner_radii = Corners::all(ScaledPixels(8.0));
+
+        let child_outer_only: Vec<PaintOperation<usize>> = vec![PaintOperation::Primitive(quad(10.0).into())];
+        let child_nested: Vec<PaintOperation<usize>> = vec![
+            PaintOperation::PushRoundedClip {
+                bounds: inner_bounds,
+                corner_radii: inner_radii,
+            },
+            PaintOperation::Primitive(quad(20.0).into()),
+            PaintOperation::PopRoundedClip,
+        ];
+        let root_ops: Vec<PaintOperation<usize>> = vec![
+            PaintOperation::PushRoundedClip {
+                bounds: outer_bounds,
+                corner_radii: outer_radii,
+            },
+            PaintOperation::Child(0),
+            PaintOperation::Child(1),
+            PaintOperation::PopRoundedClip,
+        ];
+
+        for _ in 0..20 {
+            let mut scene = Scene::default();
+            scene.replay_operations(&root_ops, &mut |scene, idx| {
+                let ops = if idx == 0 { &child_outer_only } else { &child_nested };
+                scene.replay_operations(ops, &mut |_, _| {});
+            });
+            assert_eq!(scene.rounded_clips.len(), 2);
+            assert_eq!(scene.rounded_clips[0].parent, 0);
+            assert_eq!(scene.rounded_clips[1].parent, 1);
+            assert_eq!(scene.quads.len(), 2);
+            assert_eq!(scene.quads[0].rounded_clip, 1);
+            assert_eq!(scene.quads[1].rounded_clip, 2);
+        }
     }
 }

@@ -232,10 +232,12 @@ fn tile_scene(tile: AtlasTile) -> Scene {
                 a: 1.0,
             },
             transformation: TransformationMatrix::default(),
+            rounded_clip: 0,
+            pad: 0,
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            rounded_clip: 0,
             tile,
             grayscale: PaddedBool32::from(false),
             opacity: 1.0,

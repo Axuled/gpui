@@ -2240,6 +2240,9 @@ impl Interactivity {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
+                            window.with_rounded_clip_geometry(
+                                style.rounded_clip(bounds, window),
+                                |window| {
                             let culled_hitbox = !window.is_a11y_active()
                                 && !window.recording_lab()
                                 && !window.is_inspector_picking(cx)
@@ -2335,6 +2338,8 @@ impl Interactivity {
                                 window.prepaint_group_hover.pop();
                             }
                             result
+                                },
+                            )
                         },
                     )
                 })
@@ -2494,6 +2499,9 @@ impl Interactivity {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
                                 |window| {
+                                    window.with_rounded_clip(
+                                        style.rounded_clip(bounds, window),
+                                        |window| {
                                     let focus_handle = self.tracked_focus_handle.clone();
                                     let paint = |window: &mut Window| {
                                         if let Some(hitbox) = hitbox {
@@ -2565,6 +2573,8 @@ impl Interactivity {
                                         }
                                     };
                                     window.with_element_tab_group(tab_group, focus_handle, paint)
+                                        },
+                                    );
                                 },
                             );
                         });

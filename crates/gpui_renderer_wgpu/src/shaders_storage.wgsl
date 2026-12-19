@@ -6,9 +6,14 @@
 // buffer its own entry points read.
 
 @group(0) @binding(2) var<storage, read> b_gradient_stops: array<LinearColorStop>;
+@group(0) @binding(3) var<storage, read> b_rounded_clips: array<RoundedClip>;
 
 fn load_gradient_stop(index: u32) -> LinearColorStop {
     return b_gradient_stops[index];
+}
+
+fn load_rounded_clip(index: u32) -> RoundedClip {
+    return b_rounded_clips[index];
 }
 
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
