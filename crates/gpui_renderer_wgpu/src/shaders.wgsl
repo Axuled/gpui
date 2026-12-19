@@ -36,10 +36,10 @@ fn color_brightness(color: vec3<f32>) -> f32 {
     return dot(color, vec3<f32>(0.30, 0.59, 0.11));
 }
 
-fn light_on_dark_contrast(enhancedContrast: f32, color: vec3<f32>) -> f32 {
+fn light_on_dark_contrast(enhancedContrast: f32, color: vec3<f32>, stroke_floor: f32) -> f32 {
     let brightness = color_brightness(color);
     let multiplier = saturate(4.0 * (0.75 - brightness));
-    return enhancedContrast * multiplier;
+    return max(enhancedContrast * multiplier, stroke_floor);
 }
 
 fn enhance_contrast(alpha: f32, k: f32) -> f32 {
@@ -62,16 +62,16 @@ fn apply_alpha_correction3(a: vec3<f32>, b: vec3<f32>, g: vec4<f32>) -> vec3<f32
     return a + a * (1.0 - a) * correction;
 }
 
-fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>) -> f32 {
-    let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
+fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_contrast_factor: f32, stroke_floor: f32, gamma_ratios: vec4<f32>) -> f32 {
+    let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, stroke_floor);
     let brightness = color_brightness(color);
 
     let contrasted = enhance_contrast(sample, enhanced_contrast);
     return apply_alpha_correction(contrasted, brightness, gamma_ratios);
 }
 
-fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>) -> vec3<f32> {
-    let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
+fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, color: vec3<f32>, enhanced_contrast_factor: f32, stroke_floor: f32, gamma_ratios: vec4<f32>) -> vec3<f32> {
+    let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, stroke_floor);
 
     let contrasted = enhance_contrast3(sample, enhanced_contrast);
     return apply_alpha_correction3(contrasted, color, gamma_ratios);
@@ -92,7 +92,7 @@ struct GammaParams {
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
-    pad: u32,
+    text_stroke_firmness: f32,
 }
 
 @group(0) @binding(0) var<uniform> globals: GlobalParams;
@@ -1571,7 +1571,7 @@ struct MonochromeSprite {
     color: Hsla,
     transformation: TransformationMatrix,
     rounded_clip: u32,
-    pad2: u32,
+    is_text: u32,
 }
 
 
@@ -1582,6 +1582,7 @@ struct MonoSpriteVarying {
     @location(2) @interpolate(flat) tile_texel_centers: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
     @location(4) @interpolate(flat) rounded_clip: u32,
+    @location(5) @interpolate(flat) stroke_floor: f32,
 }
 
 @vertex
@@ -1597,6 +1598,7 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     out.rounded_clip = sprite.rounded_clip;
+    out.stroke_floor = select(0.0, gamma_params.text_stroke_firmness, sprite.is_text != 0u);
     return out;
 }
 
@@ -1606,7 +1608,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     let sample = textureSample(t_sprite, s_sprite, tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
+    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, input.stroke_floor, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {

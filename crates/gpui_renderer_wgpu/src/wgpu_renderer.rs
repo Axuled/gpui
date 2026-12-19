@@ -108,7 +108,7 @@ struct GammaParams {
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
-    _pad: u32,
+    text_stroke_firmness: f32,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -1460,7 +1460,7 @@ impl WgpuRendererCore {
             grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
             subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
             is_bgr: self.is_bgr as u32,
-            _pad: 0,
+            text_stroke_firmness: scene.text_stroke_firmness,
         };
         self.resources.queue.write_buffer(
             &self.resources.globals_buffer,
@@ -3020,6 +3020,10 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
+    }
+
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        self.core.dual_source_blending
     }
 
     #[cfg(feature = "bench-support")]

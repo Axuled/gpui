@@ -5,7 +5,8 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    float text_stroke_firmness;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -1358,7 +1359,7 @@ struct MonochromeSprite {
     Hsla color;
     TransformationMatrix transformation;
     uint rounded_clip;
-    uint pad2;
+    uint is_text;
 };
 
 struct MonochromeSpriteFragmentInput {
@@ -1368,6 +1369,7 @@ struct MonochromeSpriteFragmentInput {
     float4 clip_distance: SV_ClipDistance;
     nointerpolation float4 tile_texel_centers: TEXCOORD2;
     nointerpolation uint rounded_clip: TEXCOORD3;
+    nointerpolation float stroke_floor: TEXCOORD4;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
@@ -1399,6 +1401,7 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.clip_distance = clip_distance;
     output.tile_texel_centers = tile_texel_centers(sprite.tile);
     output.rounded_clip = sprite.rounded_clip;
+    output.stroke_floor = (sprite.is_text != 0u) ? text_stroke_firmness : 0.0;
     return output;
 }
 
@@ -1411,10 +1414,10 @@ float color_brightness(float3 color) {
     return dot(color, float3(0.30f, 0.59f, 0.11f));
 }
 
-float light_on_dark_contrast(float enhancedContrast, float3 color) {
+float light_on_dark_contrast(float enhancedContrast, float3 color, float stroke_floor) {
     float brightness = color_brightness(color);
     float multiplier = saturate(4.0f * (0.75f - brightness));
-    return enhancedContrast * multiplier;
+    return max(enhancedContrast * multiplier, stroke_floor);
 }
 
 float enhance_contrast(float alpha, float k) {
@@ -1437,16 +1440,16 @@ float3 apply_alpha_correction3(float3 a, float3 b, float4 g) {
     return a + a * (1.0f - a) * correction;
 }
 
-float apply_contrast_and_gamma_correction(float sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
+float apply_contrast_and_gamma_correction(float sample, float3 color, float enhanced_contrast_factor, float stroke_floor, float4 gamma_ratios) {
+    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, stroke_floor);
     float brightness = color_brightness(color);
 
     float contrasted = enhance_contrast(sample, enhanced_contrast);
     return apply_alpha_correction(contrasted, brightness, gamma_ratios);
 }
 
-float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios) {
-    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color);
+float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float enhanced_contrast_factor, float stroke_floor, float4 gamma_ratios) {
+    float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, stroke_floor);
 
     float3 contrasted = enhance_contrast3(sample, enhanced_contrast);
     return apply_alpha_correction3(contrasted, color, gamma_ratios);
@@ -1457,7 +1460,7 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     float2 tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float sample = t_sprite.Sample(s_sprite, tile_position).r;
-    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, input.stroke_floor, gamma_ratios);
     float clip_alpha = rounded_clip_alpha(input.position.xy, input.rounded_clip);
     return float4(input.color.rgb, input.color.a * alpha_corrected * clip_alpha);
 }
@@ -1474,7 +1477,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     if (is_bgr) {
         sample = sample.bgr;
     }
-    float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, text_stroke_firmness, gamma_ratios);
     float clip_alpha = rounded_clip_alpha(input.position.xy, input.rounded_clip);
 
     SubpixelSpriteFragmentOutput output;

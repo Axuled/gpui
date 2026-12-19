@@ -4309,6 +4309,7 @@ impl Window {
                     scale_factor,
                 );
             }
+            self.rendered_frame.scene.text_stroke_firmness = cx.text_stroke_firmness();
             self.rendered_frame.scene.finish();
         } else {
             self.rendered_frame.scene.clear();
@@ -6346,7 +6347,7 @@ impl Window {
                     tile,
                     transformation: TransformationMatrix::unit(),
                     rounded_clip: 0,
-                    pad: 0,
+                    is_text: 1,
                 });
             }
         }
@@ -6505,7 +6506,7 @@ impl Window {
             tile: entry.tile,
             transformation,
             rounded_clip: 0,
-            pad: 0,
+            is_text: 0,
         };
         match animation {
             Some(animation) => self

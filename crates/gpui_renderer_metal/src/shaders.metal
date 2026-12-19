@@ -699,6 +699,7 @@ struct MonochromeSpriteFragmentInput {
   float4 clip_distance;
   float4 tile_texel_centers [[flat]];
   uint rounded_clip [[flat]];
+  uint is_text [[flat]];
 };
 
 vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
@@ -722,7 +723,8 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
       color,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
       tile_texel_centers(sprite.tile, atlas_size),
-      sprite.rounded_clip};
+      sprite.rounded_clip,
+      sprite.is_text};
 }
 
 fragment float4 monochrome_sprite_fragment(
@@ -730,6 +732,8 @@ fragment float4 monochrome_sprite_fragment(
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     constant RoundedClip *rounded_clips
     [[buffer(GlobalInputIndex_RoundedClips)]],
+    constant float *text_stroke_firmness
+    [[buffer(GlobalInputIndex_TextStrokeFirmness)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   if (any(input.clip_distance < float4(0.0))) {
     return float4(0.0);
@@ -741,8 +745,13 @@ fragment float4 monochrome_sprite_fragment(
   float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
                                input.tile_texel_centers.zw);
   float4 sample = atlas_texture.sample(atlas_texture_sampler, tile_position);
+  float alpha = sample.a;
+  if (input.is_text != 0u && *text_stroke_firmness > 0.0) {
+    float k = *text_stroke_firmness;
+    alpha = alpha * (k + 1.0) / (alpha * k + 1.0);
+  }
   float4 color = input.color;
-  color.a *= sample.a *
+  color.a *= alpha *
              rounded_clip_alpha(input.position.xy, input.rounded_clip,
                                 rounded_clips);
   return color;

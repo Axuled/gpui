@@ -115,6 +115,8 @@ pub struct Scene {
     /// Per-frame rounded clip masks referenced by 1-based `rounded_clip` IDs.
     pub rounded_clips: Vec<RoundedClip>,
     rounded_clip_stack: Vec<u32>,
+    /// Minimum text stroke firmness floor for this frame (`0.0` = platform default).
+    pub text_stroke_firmness: f32,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
@@ -139,6 +141,7 @@ impl Scene {
         self.native_views.clear();
         self.rounded_clips.clear();
         self.rounded_clip_stack.clear();
+        self.text_stroke_firmness = 0.0;
         self.animations.clear();
     }
 
@@ -1250,7 +1253,8 @@ pub struct MonochromeSprite {
     pub color: Hsla,
     pub transformation: TransformationMatrix,
     pub rounded_clip: u32,
-    pub pad: u32,
+    /// Non-zero for text glyphs; zero for icons/SVGs so stroke firmness only applies to text.
+    pub is_text: u32,
 }
 
 /// Refers to an animation of the scene a sprite is inserted into.

@@ -787,6 +787,12 @@ impl MetalRenderer {
                 instance_bindings.rounded_clips.offset,
                 GlobalInputIndex::RoundedClips as usize,
             );
+            let text_stroke_firmness = scene.text_stroke_firmness;
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&text_stroke_firmness).cast(),
+                mem::size_of_val(&text_stroke_firmness),
+                GlobalInputIndex::TextStrokeFirmness as usize,
+            );
         }
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);

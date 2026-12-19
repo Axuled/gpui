@@ -1723,6 +1723,11 @@ pub trait PlatformHeadlessRenderer {
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
 
+    /// Whether this headless renderer supports subpixel text rendering (ClearType / dual-source).
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        false
+    }
+
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
     /// when this renderer can't measure GPU work.

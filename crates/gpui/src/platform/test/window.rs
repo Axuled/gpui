@@ -658,7 +658,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        self.0
+            .lock()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.is_subpixel_rendering_supported())
     }
 
     fn get_title(&self) -> String {

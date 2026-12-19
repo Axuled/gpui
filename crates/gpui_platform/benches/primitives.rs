@@ -475,7 +475,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                         color: rectangle.color,
                         transformation: TransformationMatrix::unit(),
                         rounded_clip: 0,
-                        pad: 0,
+                        is_text: 1,
                     });
                 }
             }
@@ -548,7 +548,7 @@ fn insert_lines(scene: &mut Scene, lines: usize) {
                 color: Hsla::default(),
                 transformation: TransformationMatrix::unit(),
                 rounded_clip: 0,
-                pad: 0,
+                is_text: 1,
             });
         }
         scene.pop_layer();

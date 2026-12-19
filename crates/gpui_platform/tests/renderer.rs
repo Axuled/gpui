@@ -318,7 +318,7 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
             color: gpui::red(),
             transformation: TransformationMatrix::unit(),
             rounded_clip: 0,
-            pad: 0,
+            is_text: 0,
         });
     }
     scene.finish();
