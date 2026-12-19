@@ -290,7 +290,7 @@ struct AnimationState {
 impl AnimationState {
     /// Re-renders the current view at `instant`, unless a re-render is already due by then.
     fn render_at(&mut self, instant: Instant, window: &Window, cx: &App) {
-        let now = cx.background_executor().now();
+        let now = crate::clock::clock_override().unwrap_or_else(|| cx.background_executor().now());
         if let Some((due, _)) = &self.wake
             && now < *due
             && *due <= instant
@@ -301,7 +301,10 @@ impl AnimationState {
         let wake = window.spawn(cx, async move |cx| {
             // A timer can fire early, and a render before `instant` would repeat the last one.
             loop {
-                let delay = instant.saturating_duration_since(cx.background_executor().now());
+                let delay = instant.saturating_duration_since(
+                    crate::clock::clock_override()
+                        .unwrap_or_else(|| cx.background_executor().now()),
+                );
                 if delay.is_zero() {
                     break;
                 }
@@ -343,7 +346,8 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         window.with_element_state_mut(global_id.unwrap(), |state, window| {
-            let now = cx.background_executor().now();
+            let now =
+                crate::clock::clock_override().unwrap_or_else(|| cx.background_executor().now());
             let initial = self.initial.unwrap_or(self.target);
             let state = state.get_or_insert_with(|| SpringElementState {
                 spring: SpringState {
@@ -474,7 +478,8 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
         window.with_element_state_mut(global_id.unwrap(), |state, window| {
-            let now = cx.background_executor().now();
+            let now =
+                crate::clock::clock_override().unwrap_or_else(|| cx.background_executor().now());
             let state = state.get_or_insert_with(|| AnimationState {
                 start: now,
                 animation_ix: 0,

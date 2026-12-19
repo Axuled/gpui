@@ -2208,27 +2208,74 @@ impl Interactivity {
                     }
                 }
 
+                let has_active_interaction = element_state.as_deref().is_some_and(|st| {
+                    st.hover_state
+                        .as_ref()
+                        .is_some_and(|h| {
+                            let h = h.borrow();
+                            h.element || h.group
+                        })
+                        || st
+                            .hover_listener_state
+                            .as_ref()
+                            .is_some_and(|h| *h.borrow())
+                        || st
+                            .clicked_state
+                            .as_ref()
+                            .is_some_and(|c| c.borrow().is_clicked())
+                        || st
+                            .pending_mouse_down
+                            .as_ref()
+                            .is_some_and(|p| p.borrow().is_some())
+                        || st
+                            .pending_keyboard_down
+                            .as_ref()
+                            .is_some_and(|p| p.borrow().is_some())
+                });
+                if has_active_interaction {
+                    window.rendered_frame.active_interactive_count += 1;
+                }
+
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                            } else {
-                                None
-                            };
+                            let culled_hitbox = !window.is_a11y_active()
+                                && !window.recording_lab()
+                                && !window.is_inspector_picking(cx)
+                                && !has_active_interaction
+                                && self.tracked_focus_handle.is_none()
+                                && self.tooltip_builder.is_none()
+                                && self.group.is_none()
+                                && self.scroll_offset.is_none()
+                                && self.window_control.is_none()
+                                && bounds.size.width > px(0.0)
+                                && bounds.size.height > px(0.0)
+                                && window
+                                    .scroll_cull_rect()
+                                    .is_some_and(|cull_rect| !bounds.intersects(&cull_rect));
+                            let hitbox =
+                                if !culled_hitbox && self.should_insert_hitbox(&style, window, cx) {
+                                    Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                } else {
+                                    None
+                                };
 
                             // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the bounds from this frame rather than the
-                            // ones from when the tooltip was scheduled.
+                            // after this, so it needs the bounds and hitbox id from this frame.
                             if self.tooltip_builder.is_some()
-                                && let Some(hitbox) = hitbox.as_ref()
                                 && let Some(element_state) = element_state.as_mut()
                             {
+                                if let Some(hitbox) = hitbox.as_ref() {
+                                    element_state
+                                        .tooltip_source_bounds
+                                        .get_or_insert_with(Default::default)
+                                        .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                }
                                 element_state
-                                    .tooltip_source_bounds
+                                    .tooltip_hitbox_id
                                     .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                    .set(hitbox.as_ref().map(|h| h.id));
                             }
 
                             let scroll_offset =
@@ -2242,6 +2289,7 @@ impl Interactivity {
                                     let depth = window.rendered_frame.records.depth() as u32;
                                     window.prepaint_group_hover.push((
                                         group.clone(),
+                                        hitbox.id,
                                         depth,
                                         contains_mouse,
                                     ));
@@ -2249,12 +2297,40 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
+                            let is_hidden = style.visibility == Visibility::Hidden;
+                            if is_hidden {
+                                window.visibility_hidden_depth += 1;
+                            }
+                            let record_prepaint_tabs =
+                                window.scroll_cull_rect().is_some() && window.visibility_hidden_depth == 0;
+                            let prepaint_tab_group =
+                                (record_prepaint_tabs && self.tab_group).then_some(self.tab_index).flatten();
+                            if let Some(index) = prepaint_tab_group {
+                                window
+                                    .prepaint_tab_stops
+                                    .push(crate::window::tab_stop::TabStopOperation::Group(index));
+                            }
+                            if record_prepaint_tabs
+                                && let Some(focus_handle) = self.tracked_focus_handle.clone()
+                            {
+                                window.prepaint_tab_stops.push(
+                                    crate::window::tab_stop::TabStopOperation::Insert(focus_handle),
+                                );
+                            }
                             let parent_hitbox = hitbox.as_ref().map(|h| h.id);
                             let result = window.with_hitbox_parent(parent_hitbox, |window| {
                                 window.with_element_opacity(style.opacity, |window| {
                                     f(&style, scroll_offset, hitbox, window, cx)
                                 })
                             });
+                            if prepaint_tab_group.is_some() {
+                                window
+                                    .prepaint_tab_stops
+                                    .push(crate::window::tab_stop::TabStopOperation::GroupEnd);
+                            }
+                            if is_hidden {
+                                window.visibility_hidden_depth -= 1;
+                            }
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
                             }
@@ -2650,46 +2726,79 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
-        if self.hover_style.is_some()
-            && let Some(hover_state) = element_state
-                .as_ref()
-                .and_then(|state| state.hover_state.clone())
-        {
+        if self.hover_style.is_some() {
             let hitbox_id = hitbox.id;
             let current_view = window.current_view();
+            let hover_state = element_state
+                .as_ref()
+                .and_then(|state| state.hover_state.clone());
 
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
-                let hovered = hitbox_id.is_hovered_for_style(window);
-                if hovered != hover_state.borrow().element {
-                    hover_state.borrow_mut().element = hovered;
-                    cx.notify(current_view);
-                }
-            });
+            if let Some(hover_state) = hover_state {
+                hover_state.borrow_mut().element = hitbox_id.is_hovered_for_style(window);
+                let on_change = move |phase: DispatchPhase, window: &Window, cx: &mut App| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let hovered = hitbox_id.is_hovered_for_style(window);
+                    if hovered != hover_state.borrow().element {
+                        hover_state.borrow_mut().element = hovered;
+                        cx.notify(current_view);
+                    }
+                };
+                window.on_mouse_event({
+                    let on_change = on_change.clone();
+                    move |_: &MouseMoveEvent, phase, window, cx| on_change(phase, window, cx)
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    on_change(phase, window, cx)
+                });
+            } else {
+                let was_hovered = Rc::new(Cell::new(hitbox_id.is_hovered_for_style(window)));
+                let on_change = move |phase: DispatchPhase, window: &Window, cx: &mut App| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let hovered = hitbox_id.is_hovered_for_style(window);
+                    if hovered != was_hovered.get() {
+                        was_hovered.set(hovered);
+                        cx.notify(current_view);
+                    }
+                };
+                window.on_mouse_event({
+                    let on_change = on_change.clone();
+                    move |_: &MouseMoveEvent, phase, window, cx| on_change(phase, window, cx)
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    on_change(phase, window, cx)
+                });
+            }
         }
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
             if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
-                let hover_state = element_state
+                if let Some(hover_state) = element_state
                     .as_ref()
                     .and_then(|element| element.hover_state.as_ref())
-                    .cloned();
-                let current_view = window.current_view();
-
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                    let group_hovered = group_hitbox_id.is_hovered_for_style(window);
-                    let was_group_hovered = hover_state
-                        .as_ref()
-                        .is_some_and(|state| state.borrow().group);
-                    if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
-                        if let Some(hover_state) = &hover_state {
+                    .cloned()
+                {
+                    hover_state.borrow_mut().group = group_hitbox_id.is_hovered_for_style(window);
+                    let current_view = window.current_view();
+                    let on_change = move |phase: DispatchPhase, window: &Window, cx: &mut App| {
+                        let group_hovered = group_hitbox_id.is_hovered_for_style(window);
+                        let was_group_hovered = hover_state.borrow().group;
+                        if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
                             hover_state.borrow_mut().group = group_hovered;
                             cx.notify(current_view);
                         }
-                    }
-                });
+                    };
+                    window.on_mouse_event({
+                        let on_change = on_change.clone();
+                        move |_: &MouseMoveEvent, phase, window, cx| on_change(phase, window, cx)
+                    });
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                        on_change(phase, window, cx)
+                    });
+                }
             }
         }
 
@@ -3005,21 +3114,34 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
+                let tooltip_hitbox_id = element_state
+                    .tooltip_hitbox_id
+                    .get_or_insert_with(Default::default)
+                    .clone();
+                tooltip_hitbox_id.set(Some(hitbox.id));
+
                 let tooltip_is_hoverable = tooltip_builder.hoverable;
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint. They
-                // are updated every prepaint, so the check follows the element when it moves.
+                // Check hitbox occlusion in the current frame so an occluding modal/sheet
+                // dismisses background tooltips immediately during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_bounds = element_state.tooltip_source_bounds.clone();
+                    let tooltip_hitbox_id = tooltip_hitbox_id.clone();
                     move |window: &Window| {
+                        let is_hovered = tooltip_hitbox_id
+                            .get()
+                            .and_then(|id| window.is_hitbox_hovered_in_next_frame(id))
+                            .unwrap_or_else(|| {
+                                source_bounds.as_ref().is_some_and(|bounds| {
+                                    bounds.get().contains(&window.mouse_position())
+                                })
+                            });
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
-                            && source_bounds.as_ref().is_some_and(|bounds| {
-                                bounds.get().contains(&window.mouse_position())
-                            })
+                            && is_hovered
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3145,13 +3267,21 @@ impl Interactivity {
             .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, window, cx));
 
         if let Some(group_hitbox) = group_hitbox {
-            let was_hovered = group_hitbox.is_hovered_for_style(window);
+            let was_hovered = Rc::new(Cell::new(group_hitbox.is_hovered_for_style(window)));
             let current_view = window.current_view();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            let on_change = move |phase: DispatchPhase, window: &Window, cx: &mut App| {
                 let hovered = group_hitbox.is_hovered_for_style(window);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
+                if phase == DispatchPhase::Capture && hovered != was_hovered.get() {
+                    was_hovered.set(hovered);
                     cx.notify(current_view);
                 }
+            };
+            window.on_mouse_event({
+                let on_change = on_change.clone();
+                move |_: &MouseMoveEvent, phase, window, cx| on_change(phase, window, cx)
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                on_change(phase, window, cx)
             });
         }
     }
@@ -3536,6 +3666,7 @@ pub struct InteractiveElementState {
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
     /// or visible tooltip is still hovered after the element has moved.
     tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+    tooltip_hitbox_id: Option<Rc<Cell<Option<HitboxId>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
@@ -3630,6 +3761,27 @@ impl GroupHitboxes {
             .get(name)?
             .last()
             .map(|(id, _, _)| *id)
+    }
+
+    pub(crate) fn push_id(
+        name: SharedString,
+        hitbox_id: HitboxId,
+        contains_mouse: bool,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let depth = window.rendered_frame.records.depth();
+        cx.default_global::<Self>()
+            .0
+            .entry(name)
+            .or_default()
+            .push((hitbox_id, depth, contains_mouse));
+    }
+
+    pub(crate) fn pop_id(name: &SharedString, cx: &mut App) {
+        if let Some(stack) = cx.default_global::<Self>().0.get_mut(name) {
+            stack.pop();
+        }
     }
 
     fn push(name: SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {

@@ -20,7 +20,7 @@ pub(super) struct TabStopMap {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum TabStopOperation {
+pub(crate) enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,

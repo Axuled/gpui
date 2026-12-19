@@ -47,28 +47,76 @@ impl Window {
             }
 
             window.with_element_state_mut::<ViewRecording, _>(global_id.unwrap(), |slot, window| {
+                let content_mask = window.content_mask();
                 let cache_key = ViewCacheKey {
                     bounds,
-                    content_mask: window.content_mask(),
+                    content_mask,
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
                     text_rendering_mode: cx.text_rendering_mode(),
                     text_stroke_firmness_bits: cx.text_stroke_firmness().to_bits(),
                 };
+                let offscreen_culled = !window.is_a11y_active()
+                    && !window.recording_lab()
+                    && bounds.size.width > Pixels::ZERO
+                    && bounds.size.height > Pixels::ZERO
+                    && window
+                        .scroll_cull_rect()
+                        .is_some_and(|cull_rect| !bounds.intersects(&cull_rect));
 
                 if let Some(recording) = slot.as_ref()
-                    && window.rendered_frame.records.is_reusable(recording.record)
-                    && recording.cache_key == cache_key
-                    && window.outer_groups_match(recording.record)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && !window.is_a11y_active()
                     && !window.recording_lab()
+                    && recording.cache_key.content_mask == cache_key.content_mask
+                    && recording.cache_key.text_style == cache_key.text_style
+                    && recording.cache_key.rem_size == cache_key.rem_size
+                    && recording.cache_key.opacity_bits == cache_key.opacity_bits
+                    && recording.cache_key.text_rendering_mode == cache_key.text_rendering_mode
+                    && recording.cache_key.text_stroke_firmness_bits
+                        == cache_key.text_stroke_firmness_bits
                 {
-                    window.reuse_prepaint_record(recording.record);
-                    cx.replay_accessed_entities(&recording.accessed_entities);
-                    return None;
+                    if window.rendered_frame.records.is_reusable(recording.record)
+                        && recording.cache_key.bounds == bounds
+                        && window.outer_groups_match(recording.record)
+                    {
+                        window.reuse_prepaint_record(recording.record);
+                        cx.replay_accessed_entities(&recording.accessed_entities);
+                        return None;
+                    }
+
+                    if offscreen_culled
+                        && !window.rendered_frame.records.is_reusable(recording.record)
+                        && window.rendered_frame.records.get(recording.record).is_some()
+                        && !recording
+                            .cache_key
+                            .bounds
+                            .intersects(&content_mask.bounds)
+                        && recording.cache_key.bounds.size == bounds.size
+                        && !window
+                            .rendered_frame
+                            .records
+                            .has_deferred_or_tooltips(recording.record)
+                    {
+                        let record = recording.record;
+                        let reused = window.transact(|window| {
+                            let prev_focus = window.rendered_frame.focus;
+                            let prev_active = window.rendered_frame.active_interactive_count;
+                            window.reuse_prepaint_record(record);
+                            if window.rendered_frame.focus != prev_focus
+                                || window.rendered_frame.active_interactive_count != prev_active
+                            {
+                                return Err(());
+                            }
+                            Ok(())
+                        });
+                        if reused.is_ok() {
+                            cx.replay_accessed_entities(&recording.accessed_entities);
+                            return None;
+                        }
+                    }
                 }
 
                 let layout_start = window.text_system.layout_index();

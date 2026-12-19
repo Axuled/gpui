@@ -89,6 +89,8 @@ impl Div {
     }
 }
 
+const SCROLL_CULL_OVERDRAW: Pixels = crate::px(250.0);
+
 /// A frame state for a `Div` element, which contains layout IDs for its children.
 ///
 /// This struct is used internally by the `Div` element to manage the layout state of its children
@@ -97,6 +99,8 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    paint_culled: Vec<bool>,
+    culled_tab_stops: Vec<(usize, Vec<crate::window::tab_stop::TabStopOperation>)>,
 }
 
 impl Styled for Div {
@@ -197,7 +201,14 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                paint_culled: Vec::new(),
+                culled_tab_stops: Vec::new(),
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -254,6 +265,7 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
+        let has_scroll_offset = self.interactivity.scroll_offset.is_some();
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -267,19 +279,84 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                let is_scroll = has_scroll_offset
+                    && (style.overflow.x == crate::Overflow::Scroll
+                        || style.overflow.y == crate::Overflow::Scroll)
+                    && !window.has_element_transform();
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
-                            let order = order_fn(window, cx);
-                            for idx in order {
-                                if let Some(child) = self.children.get_mut(idx) {
+                        let mut prepaint_children = |window: &mut Window| {
+                            if let Some(order_fn) = &self.prepaint_order_fn {
+                                let order = order_fn(window, cx);
+                                for idx in order {
+                                    if let Some(child) = self.children.get_mut(idx) {
+                                        child.prepaint(window, cx);
+                                    }
+                                }
+                                return;
+                            }
+                            let cull_rect = if self.prepaint_listener.is_none()
+                                && !window.is_a11y_active()
+                                && !window.recording_lab()
+                                && request_layout.child_layout_ids.len() == self.children.len()
+                            {
+                                window.scroll_cull_rect()
+                            } else {
+                                None
+                            };
+                            if let Some(cull_rect) = cull_rect {
+                                let child_count = self.children.len();
+                                for (ix, child) in self.children.iter_mut().enumerate() {
+                                    let child_bounds =
+                                        window.layout_bounds(request_layout.child_layout_ids[ix]);
+                                    let prev_deferred =
+                                        window.rendered_frame.active_deferred_draws.len();
+                                    let prev_tooltips = window.rendered_frame.tooltip_request_count;
+                                    let prev_focus = window.rendered_frame.focus;
+                                    let prev_active_interactive =
+                                        window.rendered_frame.active_interactive_count;
+                                    let tab_start = window.prepaint_tab_stops.len();
+                                    child.prepaint(window, cx);
+                                    let has_area = child_bounds.size.width > Pixels::ZERO
+                                        && child_bounds.size.height > Pixels::ZERO;
+                                    let culled = has_area
+                                        && !child_bounds.intersects(&cull_rect)
+                                        && window.rendered_frame.active_deferred_draws.len()
+                                            == prev_deferred
+                                        && window.rendered_frame.tooltip_request_count
+                                            == prev_tooltips
+                                        && window.rendered_frame.focus == prev_focus
+                                        && window.rendered_frame.active_interactive_count
+                                            == prev_active_interactive;
+                                    if culled {
+                                        if request_layout.paint_culled.is_empty() {
+                                            request_layout.paint_culled.resize(child_count, false);
+                                        }
+                                        request_layout.paint_culled[ix] = true;
+                                        if window.prepaint_tab_stops.len() > tab_start {
+                                            let ops = window
+                                                .prepaint_tab_stops
+                                                .drain(tab_start..)
+                                                .collect();
+                                            request_layout.culled_tab_stops.push((ix, ops));
+                                        }
+                                    } else {
+                                        window.prepaint_tab_stops.truncate(tab_start);
+                                    }
+                                }
+                            } else {
+                                for child in &mut self.children {
                                     child.prepaint(window, cx);
                                 }
                             }
+                        };
+                        if is_scroll {
+                            window.with_scroll_cull_rect(
+                                bounds.dilate(SCROLL_CULL_OVERDRAW),
+                                prepaint_children,
+                            );
                         } else {
-                            for child in &mut self.children {
-                                child.prepaint(window, cx);
-                            }
+                            prepaint_children(window);
                         }
                     });
 
@@ -299,7 +376,7 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
@@ -321,6 +398,7 @@ impl Element for Div {
             });
         }
 
+        let has_scroll_offset = self.interactivity.scroll_offset.is_some();
         window.with_image_cache(image_cache, |window| {
             self.interactivity.paint(
                 global_id,
@@ -335,8 +413,45 @@ impl Element for Div {
                         return;
                     }
 
-                    for child in &mut self.children {
-                        child.paint(window, cx);
+                    let is_scroll = has_scroll_offset
+                        && (style.overflow.x == crate::Overflow::Scroll
+                            || style.overflow.y == crate::Overflow::Scroll)
+                        && !window.has_element_transform();
+                    let mut paint_children = |window: &mut Window| {
+                        let allow_cull = !window.is_a11y_active()
+                            && !window.recording_lab()
+                            && !window.has_element_transform();
+                        let mut tab_cursor = 0usize;
+                        for (ix, child) in self.children.iter_mut().enumerate() {
+                            if allow_cull
+                                && request_layout.paint_culled.get(ix).copied().unwrap_or(false)
+                            {
+                                while tab_cursor < request_layout.culled_tab_stops.len()
+                                    && request_layout.culled_tab_stops[tab_cursor].0 < ix
+                                {
+                                    tab_cursor += 1;
+                                }
+                                if let Some((_, ops)) = request_layout
+                                    .culled_tab_stops
+                                    .get(tab_cursor)
+                                    .filter(|(child_ix, _)| *child_ix == ix)
+                                {
+                                    for op in ops {
+                                        window.rendered_frame.records.push_tab_stop(op.clone());
+                                    }
+                                }
+                                continue;
+                            }
+                            child.paint(window, cx);
+                        }
+                    };
+                    if is_scroll {
+                        window.with_scroll_cull_rect(
+                            bounds.dilate(SCROLL_CULL_OVERDRAW),
+                            paint_children,
+                        );
+                    } else {
+                        paint_children(window);
                     }
                 },
             )

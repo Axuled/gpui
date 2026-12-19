@@ -1350,7 +1350,7 @@ impl PaintedPath {
     }
 
     pub fn bounds(&self) -> Bounds<ScaledPixels> {
-        self.bounds
+        self.paint.bounds
     }
 
     pub fn color(&self) -> Background {

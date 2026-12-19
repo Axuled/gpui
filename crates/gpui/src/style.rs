@@ -651,8 +651,7 @@ impl TextBoxEdge {
 }
 
 /// The properties that can be used to style text in GPUI
-#[derive(Refineable, Clone, Debug, PartialEq)]
-#[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     /// The color of the text
     pub color: Hsla,
@@ -710,6 +709,490 @@ pub struct TextStyle {
 
     /// CSS `text-box-edge` selecting the font metrics targeted by `text_box_trim`.
     pub text_box_edge: TextBoxEdge,
+}
+
+/// A refinement that can be applied to a [`TextStyle`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextStyleRefinement {
+    /// The color of the text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Hsla>,
+
+    /// The font family to use
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<SharedString>,
+
+    /// The font features to use
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_features: Option<FontFeatures>,
+
+    /// The fallback fonts to use
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_fallbacks: Option<FontFallbacks>,
+
+    /// The font size to use, in pixels or rems.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<AbsoluteLength>,
+
+    /// The line height to use, in pixels or fractions
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<DefiniteLength>,
+
+    /// CSS `line-height: normal` override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_height_normal: Option<bool>,
+
+    /// The font weight, e.g. bold
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<FontWeight>,
+
+    /// The font style, e.g. italic
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_style: Option<FontStyle>,
+
+    /// The background color of the text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<Hsla>,
+
+    /// The underline style of the text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underline: Option<UnderlineStyle>,
+
+    /// The strikethrough style of the text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<StrikethroughStyle>,
+
+    /// How to handle whitespace in the text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub white_space: Option<WhiteSpace>,
+
+    /// The text should be truncated if it overflows the width of the element
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_overflow: Option<TextOverflow>,
+
+    /// How the text should be aligned within the element
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<TextAlign>,
+
+    /// The number of lines to display before truncating the text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_clamp: Option<usize>,
+
+    /// Extra horizontal space inserted after each grapheme cluster (CSS `letter-spacing`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<Pixels>,
+
+    /// CSS `text-box-trim` override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_box_trim: Option<TextBoxTrim>,
+
+    /// CSS `text-box-edge` override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_box_edge: Option<TextBoxEdge>,
+}
+
+impl TextStyleRefinement {
+    /// Returns `true` if any field is `Some`.
+    pub fn is_some(&self) -> bool {
+        !::refineable::IsEmpty::is_empty(self)
+    }
+}
+
+impl ::refineable::IsEmpty for TextStyleRefinement {
+    fn is_empty(&self) -> bool {
+        self.color.is_none()
+            && self.font_family.is_none()
+            && self.font_features.is_none()
+            && self.font_fallbacks.is_none()
+            && self.font_size.is_none()
+            && self.line_height.is_none()
+            && self.line_height_normal.is_none()
+            && self.font_weight.is_none()
+            && self.font_style.is_none()
+            && self.background_color.is_none()
+            && self.underline.is_none()
+            && self.strikethrough.is_none()
+            && self.white_space.is_none()
+            && self.text_overflow.is_none()
+            && self.text_align.is_none()
+            && self.line_clamp.is_none()
+            && self.letter_spacing.is_none()
+            && self.text_box_trim.is_none()
+            && self.text_box_edge.is_none()
+    }
+}
+
+impl Refineable for TextStyle {
+    type Refinement = TextStyleRefinement;
+
+    fn refine(&mut self, refinement: &Self::Refinement) {
+        if let Some(color) = refinement.color {
+            self.color = color;
+        }
+        if let Some(font_family) = &refinement.font_family {
+            self.font_family = font_family.clone();
+        }
+        if let Some(font_features) = &refinement.font_features {
+            self.font_features = font_features.clone();
+        }
+        if let Some(font_fallbacks) = &refinement.font_fallbacks {
+            self.font_fallbacks = Some(font_fallbacks.clone());
+        }
+        if let Some(font_size) = refinement.font_size {
+            self.font_size = font_size;
+        }
+        // Grove: CSS `line-height: normal` and explicit `line-height` override each other.
+        if refinement.line_height_normal == Some(true) {
+            self.line_height_normal = true;
+        } else if let Some(line_height) = refinement.line_height {
+            self.line_height = line_height;
+            self.line_height_normal = false;
+        } else if let Some(normal) = refinement.line_height_normal {
+            self.line_height_normal = normal;
+        }
+        if let Some(font_weight) = refinement.font_weight {
+            self.font_weight = font_weight;
+        }
+        if let Some(font_style) = refinement.font_style {
+            self.font_style = font_style;
+        }
+        if let Some(background_color) = refinement.background_color {
+            self.background_color = Some(background_color);
+        }
+        if let Some(underline) = refinement.underline {
+            self.underline = Some(underline);
+        }
+        if let Some(strikethrough) = refinement.strikethrough {
+            self.strikethrough = Some(strikethrough);
+        }
+        if let Some(white_space) = refinement.white_space {
+            self.white_space = white_space;
+        }
+        if let Some(text_overflow) = &refinement.text_overflow {
+            self.text_overflow = Some(text_overflow.clone());
+        }
+        if let Some(text_align) = refinement.text_align {
+            self.text_align = text_align;
+        }
+        if let Some(line_clamp) = refinement.line_clamp {
+            self.line_clamp = Some(line_clamp);
+        }
+        if let Some(letter_spacing) = refinement.letter_spacing {
+            self.letter_spacing = letter_spacing;
+        }
+        if let Some(text_box_trim) = refinement.text_box_trim {
+            self.text_box_trim = text_box_trim;
+        }
+        if let Some(text_box_edge) = refinement.text_box_edge {
+            self.text_box_edge = text_box_edge;
+        }
+    }
+
+    fn refined(mut self, refinement: Self::Refinement) -> Self {
+        self.refine(&refinement);
+        self
+    }
+
+    fn is_superset_of(&self, refinement: &Self::Refinement) -> bool {
+        refinement.color.is_none_or(|v| self.color == v)
+            && refinement
+                .font_family
+                .as_ref()
+                .is_none_or(|v| self.font_family == *v)
+            && refinement
+                .font_features
+                .as_ref()
+                .is_none_or(|v| self.font_features == *v)
+            && refinement
+                .font_fallbacks
+                .as_ref()
+                .is_none_or(|v| self.font_fallbacks.as_ref() == Some(v))
+            && refinement.font_size.is_none_or(|v| self.font_size == v)
+            && refinement.line_height.is_none_or(|v| self.line_height == v)
+            && refinement
+                .line_height_normal
+                .is_none_or(|v| self.line_height_normal == v)
+            && refinement.font_weight.is_none_or(|v| self.font_weight == v)
+            && refinement.font_style.is_none_or(|v| self.font_style == v)
+            && refinement
+                .background_color
+                .is_none_or(|v| self.background_color == Some(v))
+            && refinement
+                .underline
+                .is_none_or(|v| self.underline == Some(v))
+            && refinement
+                .strikethrough
+                .is_none_or(|v| self.strikethrough == Some(v))
+            && refinement.white_space.is_none_or(|v| self.white_space == v)
+            && refinement
+                .text_overflow
+                .as_ref()
+                .is_none_or(|v| self.text_overflow.as_ref() == Some(v))
+            && refinement.text_align.is_none_or(|v| self.text_align == v)
+            && refinement
+                .line_clamp
+                .is_none_or(|v| self.line_clamp == Some(v))
+            && refinement
+                .letter_spacing
+                .is_none_or(|v| self.letter_spacing == v)
+            && refinement
+                .text_box_trim
+                .is_none_or(|v| self.text_box_trim == v)
+            && refinement
+                .text_box_edge
+                .is_none_or(|v| self.text_box_edge == v)
+    }
+
+    fn subtract(&self, refinement: &Self::Refinement) -> Self::Refinement {
+        TextStyleRefinement {
+            color: (refinement.color != Some(self.color)).then_some(self.color),
+            font_family: (refinement.font_family.as_ref() != Some(&self.font_family))
+                .then(|| self.font_family.clone()),
+            font_features: (refinement.font_features.as_ref() != Some(&self.font_features))
+                .then(|| self.font_features.clone()),
+            font_fallbacks: (refinement.font_fallbacks != self.font_fallbacks)
+                .then(|| self.font_fallbacks.clone())
+                .flatten(),
+            font_size: (refinement.font_size != Some(self.font_size)).then_some(self.font_size),
+            line_height: (!self.line_height_normal
+                && refinement.line_height != Some(self.line_height))
+            .then_some(self.line_height),
+            line_height_normal: (refinement.line_height_normal != Some(self.line_height_normal))
+                .then_some(self.line_height_normal),
+            font_weight: (refinement.font_weight != Some(self.font_weight))
+                .then_some(self.font_weight),
+            font_style: (refinement.font_style != Some(self.font_style)).then_some(self.font_style),
+            background_color: (refinement.background_color != self.background_color)
+                .then_some(self.background_color)
+                .flatten(),
+            underline: (refinement.underline != self.underline)
+                .then_some(self.underline)
+                .flatten(),
+            strikethrough: (refinement.strikethrough != self.strikethrough)
+                .then_some(self.strikethrough)
+                .flatten(),
+            white_space: (refinement.white_space != Some(self.white_space))
+                .then_some(self.white_space),
+            text_overflow: (refinement.text_overflow != self.text_overflow)
+                .then(|| self.text_overflow.clone())
+                .flatten(),
+            text_align: (refinement.text_align != Some(self.text_align)).then_some(self.text_align),
+            line_clamp: (refinement.line_clamp != self.line_clamp)
+                .then_some(self.line_clamp)
+                .flatten(),
+            letter_spacing: (refinement.letter_spacing != Some(self.letter_spacing))
+                .then_some(self.letter_spacing),
+            text_box_trim: (refinement.text_box_trim != Some(self.text_box_trim))
+                .then_some(self.text_box_trim),
+            text_box_edge: (refinement.text_box_edge != Some(self.text_box_edge))
+                .then_some(self.text_box_edge),
+        }
+    }
+}
+
+impl Refineable for TextStyleRefinement {
+    type Refinement = TextStyleRefinement;
+
+    fn refine(&mut self, refinement: &Self::Refinement) {
+        if let Some(color) = refinement.color {
+            self.color = Some(color);
+        }
+        if let Some(font_family) = &refinement.font_family {
+            self.font_family = Some(font_family.clone());
+        }
+        if let Some(font_features) = &refinement.font_features {
+            self.font_features = Some(font_features.clone());
+        }
+        if let Some(font_fallbacks) = &refinement.font_fallbacks {
+            self.font_fallbacks = Some(font_fallbacks.clone());
+        }
+        if let Some(font_size) = refinement.font_size {
+            self.font_size = Some(font_size);
+        }
+        // Grove: CSS `line-height: normal` clears an explicit `line-height`, and vice versa.
+        if refinement.line_height_normal == Some(true) {
+            self.line_height_normal = Some(true);
+            self.line_height = None;
+        } else if let Some(line_height) = refinement.line_height {
+            self.line_height = Some(line_height);
+            self.line_height_normal = Some(false);
+        } else if let Some(normal) = refinement.line_height_normal {
+            self.line_height_normal = Some(normal);
+        }
+        if let Some(font_weight) = refinement.font_weight {
+            self.font_weight = Some(font_weight);
+        }
+        if let Some(font_style) = refinement.font_style {
+            self.font_style = Some(font_style);
+        }
+        if let Some(background_color) = refinement.background_color {
+            self.background_color = Some(background_color);
+        }
+        if let Some(underline) = refinement.underline {
+            self.underline = Some(underline);
+        }
+        if let Some(strikethrough) = refinement.strikethrough {
+            self.strikethrough = Some(strikethrough);
+        }
+        if let Some(white_space) = refinement.white_space {
+            self.white_space = Some(white_space);
+        }
+        if let Some(text_overflow) = &refinement.text_overflow {
+            self.text_overflow = Some(text_overflow.clone());
+        }
+        if let Some(text_align) = refinement.text_align {
+            self.text_align = Some(text_align);
+        }
+        if let Some(line_clamp) = refinement.line_clamp {
+            self.line_clamp = Some(line_clamp);
+        }
+        if let Some(letter_spacing) = refinement.letter_spacing {
+            self.letter_spacing = Some(letter_spacing);
+        }
+        if let Some(text_box_trim) = refinement.text_box_trim {
+            self.text_box_trim = Some(text_box_trim);
+        }
+        if let Some(text_box_edge) = refinement.text_box_edge {
+            self.text_box_edge = Some(text_box_edge);
+        }
+    }
+
+    fn refined(mut self, refinement: Self::Refinement) -> Self {
+        self.refine(&refinement);
+        self
+    }
+
+    fn is_superset_of(&self, refinement: &Self::Refinement) -> bool {
+        refinement.color.is_none_or(|v| self.color == Some(v))
+            && refinement
+                .font_family
+                .as_ref()
+                .is_none_or(|v| self.font_family.as_ref() == Some(v))
+            && refinement
+                .font_features
+                .as_ref()
+                .is_none_or(|v| self.font_features.as_ref() == Some(v))
+            && refinement
+                .font_fallbacks
+                .as_ref()
+                .is_none_or(|v| self.font_fallbacks.as_ref() == Some(v))
+            && refinement
+                .font_size
+                .is_none_or(|v| self.font_size == Some(v))
+            && refinement
+                .line_height
+                .is_none_or(|v| self.line_height == Some(v))
+            && refinement
+                .line_height_normal
+                .is_none_or(|v| self.line_height_normal == Some(v))
+            && refinement
+                .font_weight
+                .is_none_or(|v| self.font_weight == Some(v))
+            && refinement
+                .font_style
+                .is_none_or(|v| self.font_style == Some(v))
+            && refinement
+                .background_color
+                .is_none_or(|v| self.background_color == Some(v))
+            && refinement
+                .underline
+                .is_none_or(|v| self.underline == Some(v))
+            && refinement
+                .strikethrough
+                .is_none_or(|v| self.strikethrough == Some(v))
+            && refinement
+                .white_space
+                .is_none_or(|v| self.white_space == Some(v))
+            && refinement
+                .text_overflow
+                .as_ref()
+                .is_none_or(|v| self.text_overflow.as_ref() == Some(v))
+            && refinement
+                .text_align
+                .is_none_or(|v| self.text_align == Some(v))
+            && refinement
+                .line_clamp
+                .is_none_or(|v| self.line_clamp == Some(v))
+            && refinement
+                .letter_spacing
+                .is_none_or(|v| self.letter_spacing == Some(v))
+            && refinement
+                .text_box_trim
+                .is_none_or(|v| self.text_box_trim == Some(v))
+            && refinement
+                .text_box_edge
+                .is_none_or(|v| self.text_box_edge == Some(v))
+    }
+
+    fn subtract(&self, refinement: &Self::Refinement) -> Self::Refinement {
+        TextStyleRefinement {
+            color: (refinement.color != self.color)
+                .then_some(self.color)
+                .flatten(),
+            font_family: (refinement.font_family != self.font_family)
+                .then(|| self.font_family.clone())
+                .flatten(),
+            font_features: (refinement.font_features != self.font_features)
+                .then(|| self.font_features.clone())
+                .flatten(),
+            font_fallbacks: (refinement.font_fallbacks != self.font_fallbacks)
+                .then(|| self.font_fallbacks.clone())
+                .flatten(),
+            font_size: (refinement.font_size != self.font_size)
+                .then_some(self.font_size)
+                .flatten(),
+            line_height: (refinement.line_height != self.line_height)
+                .then_some(self.line_height)
+                .flatten(),
+            line_height_normal: (refinement.line_height_normal != self.line_height_normal)
+                .then_some(self.line_height_normal)
+                .flatten(),
+            font_weight: (refinement.font_weight != self.font_weight)
+                .then_some(self.font_weight)
+                .flatten(),
+            font_style: (refinement.font_style != self.font_style)
+                .then_some(self.font_style)
+                .flatten(),
+            background_color: (refinement.background_color != self.background_color)
+                .then_some(self.background_color)
+                .flatten(),
+            underline: (refinement.underline != self.underline)
+                .then_some(self.underline)
+                .flatten(),
+            strikethrough: (refinement.strikethrough != self.strikethrough)
+                .then_some(self.strikethrough)
+                .flatten(),
+            white_space: (refinement.white_space != self.white_space)
+                .then_some(self.white_space)
+                .flatten(),
+            text_overflow: (refinement.text_overflow != self.text_overflow)
+                .then(|| self.text_overflow.clone())
+                .flatten(),
+            text_align: (refinement.text_align != self.text_align)
+                .then_some(self.text_align)
+                .flatten(),
+            line_clamp: (refinement.line_clamp != self.line_clamp)
+                .then_some(self.line_clamp)
+                .flatten(),
+            letter_spacing: (refinement.letter_spacing != self.letter_spacing)
+                .then_some(self.letter_spacing)
+                .flatten(),
+            text_box_trim: (refinement.text_box_trim != self.text_box_trim)
+                .then_some(self.text_box_trim)
+                .flatten(),
+            text_box_edge: (refinement.text_box_edge != self.text_box_edge)
+                .then_some(self.text_box_edge)
+                .flatten(),
+        }
+    }
+}
+
+impl From<TextStyleRefinement> for TextStyle {
+    fn from(value: TextStyleRefinement) -> Self {
+        let mut style = TextStyle::default();
+        style.refine(&value);
+        style
+    }
 }
 
 impl Default for TextStyle {

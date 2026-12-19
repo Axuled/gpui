@@ -340,8 +340,7 @@ impl ListState {
     }
 
     pub(crate) fn scroll_top_px(&self) -> Pixels {
-        let state = self.0.borrow();
-        state.scroll_top(&state.logical_scroll_top())
+        self.0.borrow().current_scroll_top_px()
     }
 
     pub(crate) fn step_scroll_by(
@@ -355,8 +354,8 @@ impl ListState {
         let Some(bounds) = state.last_layout_bounds else {
             return false;
         };
-        let mut scroll_top = state.logical_scroll_top();
-        let before = state.scroll_top(&scroll_top);
+        let before = state.current_scroll_top_px();
+        let mut scroll_top = state.list_offset_at_y(before);
         state.scroll(
             &mut scroll_top,
             bounds.size.height,
@@ -365,7 +364,7 @@ impl ListState {
             window,
             cx,
         );
-        let after = state.scroll_top(&scroll_top);
+        let after = state.current_scroll_top_px();
         (after - before).abs() > px(0.01)
     }
 
@@ -1046,6 +1045,18 @@ impl StateInner {
             Bias::Right,
         );
         start.height + logical_scroll_top.offset_in_item
+    }
+
+    fn current_scroll_top_px(&self) -> Pixels {
+        if self.scroll_anchor.is_none() && self.alignment == ListAlignment::Bottom {
+            return self.max_scroll_offset();
+        }
+        let top = self.scroll_top(&self.logical_scroll_top());
+        if self.alignment == ListAlignment::Bottom {
+            top.min(self.max_scroll_offset())
+        } else {
+            top
+        }
     }
 
     fn list_offset_at_y(&self, y: Pixels) -> ListOffset {

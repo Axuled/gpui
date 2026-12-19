@@ -468,6 +468,23 @@ impl LineLayout {
         break_indices.extend(
             LineWrapper::break_indices(text).filter(|&i| cluster_starts.get(i) == Some(&i)),
         );
+        // Grove: paths wrap after `\` and never start a row with `\` (Patch 89).
+        if text.as_bytes().contains(&b'\\') {
+            let bytes = text.as_bytes();
+            break_indices.retain(|&i| !(bytes.get(i) == Some(&b'\\') && i > 0 && bytes[i - 1] != b' '));
+            for (pos, &b) in bytes.iter().enumerate() {
+                if b == b'\\' {
+                    let next = pos + 1;
+                    if cluster_starts.get(next) == Some(&next)
+                        && !matches!(bytes.get(next), None | Some(b' ') | Some(b'\\'))
+                    {
+                        break_indices.push(next);
+                    }
+                }
+            }
+            break_indices.sort_unstable();
+            break_indices.dedup();
+        }
         let mut current_segment: Option<Range<usize>> = None;
         let mut previous = None;
         let mut plan = Vec::with_capacity(self.runs.iter().map(|run| run.glyphs.len()).sum());
@@ -1025,18 +1042,36 @@ impl<'a> PlacedLine<'a> {
     }
 }
 
-/// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
-/// the rest. The two never share a key, so only the smaller map's entries are moved.
+/// Moves the layouts in `unused` that are held outside the cache into `cache`,
+/// and retains the remaining evicted entries in `lru` in recency order.
 fn keep_held_layouts<V>(
     cache: &mut FxHashMap<Arc<CacheKey>, V>,
     unused: &mut FxHashMap<Arc<CacheKey>, V>,
+    used: &mut Vec<Arc<CacheKey>>,
+    lru: &mut BoundedLru<Arc<CacheKey>, V>,
     held: impl Fn(&V) -> bool,
+    mut on_evict: impl FnMut(&V),
 ) {
-    unused.retain(|_, layout| held(layout));
-    if unused.len() > cache.len() {
-        std::mem::swap(cache, unused);
+    let mut kept = Vec::new();
+    for key in used.drain(..) {
+        if let Some((k, v)) = unused.remove_entry(&key) {
+            if held(&v) {
+                kept.push((k, v));
+            } else {
+                on_evict(&v);
+                lru.insert(k, v);
+            }
+        }
     }
-    cache.extend(unused.drain());
+    for (k, v) in unused.drain() {
+        if held(&v) {
+            kept.push((k, v));
+        } else {
+            on_evict(&v);
+            lru.insert(k, v);
+        }
+    }
+    cache.extend(kept);
 }
 
 fn recycle_layout_buffers<V>(
@@ -1072,10 +1107,159 @@ struct WrapScratch {
     break_indices: Vec<usize>,
 }
 
-#[derive(Default)]
+/// Cross-frame retention cap for `LineLayoutCache` so scrolled paragraphs
+/// returning to the viewport avoid re-shaping in the platform text system.
+const CROSS_FRAME_LRU_CAPACITY: usize = 512;
+
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct BoundedLru<K, V> {
+    capacity: usize,
+    index: FxHashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K, V> BoundedLru<K, V>
+where
+    K: Clone + Eq + Hash,
+{
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            index: FxHashMap::default(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let slot = self.index.remove(key)?;
+        self.unlink(slot);
+        let node = self.nodes.get_mut(slot)?.take()?;
+        self.free.push(slot);
+        Some((node.key, node.value))
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+                node.value = value;
+            }
+            self.unlink(slot);
+            self.push_front(slot);
+            return;
+        }
+        if self.index.len() >= self.capacity {
+            self.evict_tail();
+        }
+        let node = LruNode {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        };
+        let slot = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, slot);
+        self.push_front(slot);
+    }
+
+    fn evict_tail(&mut self) {
+        let Some(slot) = self.tail else {
+            return;
+        };
+        self.unlink(slot);
+        if let Some(node) = self.nodes.get_mut(slot).and_then(Option::take) {
+            self.index.remove(&node.key);
+            self.free.push(slot);
+        }
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let Some((prev, next)) = self
+            .nodes
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|n| (n.prev, n.next))
+        else {
+            return;
+        };
+        if let Some(p) = prev {
+            if let Some(node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(node) = self.nodes.get_mut(n).and_then(Option::as_mut) {
+                node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(node) = self.nodes.get_mut(h).and_then(Option::as_mut) {
+                node.prev = Some(slot);
+            }
+        } else {
+            self.tail = Some(slot);
+        }
+        self.head = Some(slot);
+    }
+}
+
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    lines_lru: BoundedLru<Arc<CacheKey>, CachedLine>,
+    wrapped_lines_lru: BoundedLru<Arc<CacheKey>, Arc<WrappedLineLayout>>,
+}
+
+impl Default for LineLayoutCacheState {
+    fn default() -> Self {
+        Self {
+            previous_frame: FrameCache::default(),
+            current_frame: FrameCache::default(),
+            lines_lru: BoundedLru::new(CROSS_FRAME_LRU_CAPACITY),
+            wrapped_lines_lru: BoundedLru::new(CROSS_FRAME_LRU_CAPACITY),
+        }
+    }
 }
 
 /// Width-independent break opportunity before each glyph in paint order.
@@ -1113,13 +1297,40 @@ impl CachedLine {
         {
             return SmallVec::new();
         }
-        if whole.is_empty() {
+        // Grove: only ranges that fit within `width` stay whole; a wider chip
+        // breaks like plain text (Patch 76).
+        let mut fitting: SmallVec<[Range<usize>; 4]> = SmallVec::new();
+        if !whole.is_empty() {
+            let mut placed = line
+                .runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter())
+                .map(|g| (g.index, g.position.x))
+                .peekable();
+            for range in whole {
+                let (mut from, mut to) = (None, line.width);
+                while let Some(&(index, x)) = placed.peek() {
+                    if index >= range.end {
+                        to = x;
+                        break;
+                    }
+                    if index >= range.start {
+                        from.get_or_insert(x);
+                    }
+                    placed.next();
+                }
+                if from.is_some_and(|from| to - from <= width) {
+                    fitting.push(range.clone());
+                }
+            }
+        }
+        if fitting.is_empty() {
             let plan = self
                 .plan
                 .get_or_init(|| line.wrap_plan(text, &[], &mut scratch.borrow_mut()));
             line.wrap(plan, width, max_lines, hang_spaces)
         } else {
-            let plan = line.wrap_plan(text, whole, &mut scratch.borrow_mut());
+            let plan = line.wrap_plan(text, &fitting, &mut scratch.borrow_mut());
             line.wrap(&plan, width, max_lines, hang_spaces)
         }
     }
@@ -1179,6 +1390,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
@@ -1216,19 +1428,40 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            lines_lru,
+            wrapped_lines_lru,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
-        // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
+        // stay cached. Wrapped lines go first; track how many evicted wrapped layouts still
+        // hold each unwrapped `LineLayout` inside `wrapped_lines_lru` so evicted unwrapped
+        // lines move to `lines_lru` alongside them instead of lingering in `previous_frame`.
+        let mut evicted_unwrapped: FxHashMap<*const LineLayout, usize> = FxHashMap::default();
         keep_held_layouts(
             &mut previous_frame.wrapped_lines,
             &mut current_frame.wrapped_lines,
+            &mut current_frame.used_wrapped_lines,
+            wrapped_lines_lru,
             |layout| Arc::strong_count(layout) > 1,
+            |layout| {
+                *evicted_unwrapped
+                    .entry(Arc::as_ptr(&layout.unwrapped_layout))
+                    .or_insert(0) += 1;
+            },
         );
         keep_held_layouts(
             &mut previous_frame.lines,
             &mut current_frame.lines,
-            |line| Arc::strong_count(&line.layout) > 1,
+            &mut current_frame.used_lines,
+            lines_lru,
+            |line| {
+                let lru_refs = evicted_unwrapped
+                    .get(&Arc::as_ptr(&line.layout))
+                    .copied()
+                    .unwrap_or(0);
+                Arc::strong_count(&line.layout) > 1 + lru_refs
+            },
+            |_| {},
         );
         recycle_layout_buffers(
             &mut current_frame.lines,
@@ -1277,12 +1510,18 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            wrapped_lines_lru,
+            ..
         } = &mut *state;
         if let Some((key, layout)) = current_frame.wrapped_lines.get_key_value(key) {
             current_frame.used_wrapped_lines.push(key.clone());
             return layout.clone();
         }
-        if let Some((key, layout)) = previous_frame.wrapped_lines.remove_entry(key) {
+        if let Some((key, layout)) = previous_frame
+            .wrapped_lines
+            .remove_entry(key)
+            .or_else(|| wrapped_lines_lru.remove_entry(key))
+        {
             current_frame
                 .wrapped_lines
                 .insert(key.clone(), layout.clone());
@@ -1408,12 +1647,18 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            lines_lru,
+            ..
         } = state;
         if let Some((key, layout)) = current_frame.lines.get_key_value(key) {
             current_frame.used_lines.push(key.clone());
             return f(layout);
         }
-        let (key, line) = previous_frame.lines.remove_entry(key).unwrap_or_else(|| {
+        let (key, line) = previous_frame
+            .lines
+            .remove_entry(key)
+            .or_else(|| lines_lru.remove_entry(key))
+            .unwrap_or_else(|| {
             let text = SharedString::from(text);
             let platform_runs: SmallVec<[FontRun; 4]> = runs
                 .iter()
@@ -1706,8 +1951,8 @@ mod tests {
 
     #[test]
     fn replay_keeps_layouts_first_requested_outside_the_range() {
-        let system =
-            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let fonts = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let system = WindowTextSystem::new(fonts.clone());
         let runs = [TextRun {
             len: 8,
             ..Default::default()
@@ -1735,6 +1980,13 @@ mod tests {
             assert!(line.upgrade().is_some());
             assert!(wrapped.upgrade().is_some());
             system.finish_frame();
+            // After an unused frame, entries move out of previous_frame into the
+            // cross-frame LRU (still alive within the 512-entry cap) until font
+            // invalidation clears both frame caches and LRUs.
+            assert!(line.upgrade().is_some());
+            assert!(wrapped.upgrade().is_some());
+            fonts.add_fonts(Vec::new()).unwrap();
+            let _ = system.layout_index();
             assert!(line.upgrade().is_none());
             assert!(wrapped.upgrade().is_none());
         }
@@ -1759,9 +2011,17 @@ mod tests {
 
         let held = shape("held");
         let dropped = Arc::downgrade(&shape("dropped").unwrapped_layout);
-        for _ in 0..3 {
+        for i in 0..(CROSS_FRAME_LRU_CAPACITY + 16) {
+            let filler = SharedString::from(format!("filler-{i}"));
+            let runs = [TextRun {
+                len: filler.len(),
+                font: font("Lilex"),
+                ..Default::default()
+            }];
+            let _ = text_system.shape_text(filler, px(14.), &runs, Some(px(100.)), None);
             text_system.finish_frame();
         }
+        text_system.finish_frame();
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
         assert!(dropped.upgrade().is_none());
@@ -1803,6 +2063,7 @@ mod tests {
             let mut identities = Vec::with_capacity(requests.len());
             identities.resize_with(requests.len(), std::sync::Weak::new);
             let mut previous = vec![None; requests.len()];
+            let mut seen_since_reset = vec![false; requests.len()];
             for frame in frames {
                 let mut current = vec![None; requests.len()];
                 for (action, slot) in frame {
@@ -1830,6 +2091,7 @@ mod tests {
                                 }
                             }
                             identities[slot] = Arc::downgrade(&line);
+                            seen_since_reset[slot] = true;
                             if matches!(action, FrameAction::Hold) {
                                 held[slot] = Some(line);
                             }
@@ -1852,6 +2114,7 @@ mod tests {
                             identities.fill(std::sync::Weak::new());
                             previous.fill(None);
                             current.fill(None);
+                            seen_since_reset.fill(false);
                             continue;
                         }
                     }
@@ -1860,7 +2123,7 @@ mod tests {
                 system.finish_frame();
                 for (i, weak) in identities.iter().enumerate() {
                     let retained = held[i].as_ref().is_some_and(|line| weak.ptr_eq(&Arc::downgrade(line)));
-                    prop_assert_eq!(weak.upgrade().is_some(), current[i].is_some() || retained, "slot {}", i);
+                    prop_assert_eq!(weak.upgrade().is_some(), seen_since_reset[i] || retained, "slot {}", i);
                 }
                 previous = current;
             }
@@ -2697,7 +2960,9 @@ mod tests {
             },
         ];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let wrapped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(55.)), None, true);
+        // "@Lead Dev" is 9 chars (~76px at 14px); at 85px it fits on its own row
+        // while "hi @Lead Dev" (~101px) overflows, so the chip wraps intact at index 3.
+        let wrapped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(85.)), None, true);
         assert_eq!(wrapped.wrap_boundaries.len(), 1);
         let first_wrapped = wrapped.unwrapped_layout.runs[wrapped.wrap_boundaries[0].run_ix]
             .glyphs[wrapped.wrap_boundaries[0].glyph_ix]

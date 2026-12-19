@@ -749,7 +749,7 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.cursor_styles, self.current).push((after, request));
     }
 
-    pub(super) fn push_tab_stop(&mut self, op: TabStopOperation) {
+    pub(crate) fn push_tab_stop(&mut self, op: TabStopOperation) {
         let after = self.records[self.current].paint_children.len() as u32;
         Self::sparse_entry(&mut self.tab_stops, self.current).push((after, op));
     }
@@ -885,6 +885,25 @@ impl FrameRecords {
 
     pub(crate) fn moving_marks_count(&self) -> usize {
         self.moving_marks.values().map(|&c| c as usize).sum()
+    }
+
+    pub(crate) fn has_deferred_or_tooltips(&self, id: FrameRecordId) -> bool {
+        if self.deferred_draws.is_empty() && self.tooltip_requests.is_empty() {
+            return false;
+        }
+        let mut stack: SmallVec<[FrameRecordId; 8]> = SmallVec::new();
+        stack.push(id);
+        while let Some(cur) = stack.pop() {
+            if self.deferred_draws.contains_key(cur) || self.tooltip_requests.contains_key(cur) {
+                return true;
+            }
+            if let Some(record) = self.records.get(cur) {
+                for child in &record.prepaint_children {
+                    stack.push(child.record);
+                }
+            }
+        }
+        false
     }
 
     // --- Transaction checkpoint & rollback ---

@@ -1007,7 +1007,13 @@ impl TextMeasure {
             (Pixels::ZERO, Pixels::ZERO)
         };
         if trim_top != Pixels::ZERO || trim_bottom != Pixels::ZERO {
-            size.height = (size.height - trim_top - trim_bottom).max(Pixels::ZERO);
+            // Compute trimmed height in device pixels so subtracting exact
+            // device-pixel trims cannot accumulate an f32 ulp that rounds up by 1 dp.
+            let trimmed_dp = (size.height.0 * scale
+                - (trim_top.0 * scale).round()
+                - (trim_bottom.0 * scale).round())
+            .max(0.0);
+            size.height = crate::px(trimmed_dp / scale);
         }
         let first_baseline =
             first_baseline(&lines, line_height, scale).map(|b| (b - trim_top).max(Pixels::ZERO));
@@ -1329,6 +1335,9 @@ impl TextLayout {
 
         if position.y < bounds.top() {
             return Err(0);
+        }
+        if element_state.trim_bottom > Pixels::ZERO && position.y > bounds.bottom() {
+            return Err(element_state.len);
         }
 
         let line_height = element_state.line_height;

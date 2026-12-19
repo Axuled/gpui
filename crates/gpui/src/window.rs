@@ -89,7 +89,7 @@ mod native_view;
 mod prompts;
 mod replay;
 mod style;
-mod tab_stop;
+pub(crate) mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
@@ -899,6 +899,9 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+    /// Grove (Patch 117): enclosing hitboxes and hover groups at defer time.
+    hitbox_stack: SmallVec<[HitboxId; 8]>,
+    hover_groups: SmallVec<[(SharedString, HitboxId, bool); 2]>,
 }
 
 pub(crate) struct ElementStateSlot {
@@ -913,7 +916,7 @@ enum ElementStateHandle {
 }
 
 pub(crate) struct Frame {
-    focus: Option<FocusId>,
+    pub(crate) focus: Option<FocusId>,
     window_active: bool,
     pub(crate) element_states: SlotMap<ElementStateId, ElementStateSlot>,
     element_state_ids: FxHashMap<GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>>,
@@ -923,7 +926,9 @@ pub(crate) struct Frame {
     window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
     overlay_key_nodes: Vec<DispatchNodeId>,
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
-    active_deferred_draws: Vec<DeferredDrawId>,
+    pub(crate) active_deferred_draws: Vec<DeferredDrawId>,
+    pub(crate) active_interactive_count: usize,
+    pub(crate) tooltip_request_count: usize,
     painted_images: Vec<ImageTileKey>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
@@ -952,6 +957,9 @@ struct PrepaintCheckpoint {
     records: FrameRecordsCheckpoint,
     dispatch_updates: usize,
     active_deferred_draws: usize,
+    active_interactive_count: usize,
+    tooltip_request_count: usize,
+    prepaint_tab_stops: usize,
     focus: Option<FocusId>,
     line_layout_index: LineLayoutIndex,
     a11y: Option<a11y::A11yCheckpoint>,
@@ -963,6 +971,9 @@ impl PrepaintCheckpoint {
             records: window.rendered_frame.records.checkpoint(),
             dispatch_updates: window.rendered_frame.dispatch_tree.pending_updates_len(),
             active_deferred_draws: window.rendered_frame.active_deferred_draws.len(),
+            active_interactive_count: window.rendered_frame.active_interactive_count,
+            tooltip_request_count: window.rendered_frame.tooltip_request_count,
+            prepaint_tab_stops: window.prepaint_tab_stops.len(),
             focus: window.rendered_frame.focus,
             line_layout_index: window.text_system.layout_index(),
             a11y: window
@@ -977,6 +988,9 @@ impl PrepaintCheckpoint {
             records,
             dispatch_updates,
             active_deferred_draws,
+            active_interactive_count,
+            tooltip_request_count,
+            prepaint_tab_stops,
             focus,
             line_layout_index,
             a11y,
@@ -1021,6 +1035,9 @@ impl PrepaintCheckpoint {
             .rendered_frame
             .active_deferred_draws
             .truncate(active_deferred_draws);
+        window.rendered_frame.active_interactive_count = active_interactive_count;
+        window.rendered_frame.tooltip_request_count = tooltip_request_count;
+        window.prepaint_tab_stops.truncate(prepaint_tab_stops);
         window.rendered_frame.focus = focus;
         window.text_system.truncate_layouts(line_layout_index);
     }
@@ -1085,6 +1102,8 @@ impl Frame {
             overlay_key_nodes: Vec::new(),
             deferred_draws: SlotMap::with_key(),
             active_deferred_draws: Vec::new(),
+            active_interactive_count: 0,
+            tooltip_request_count: 0,
             painted_images: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
@@ -1369,12 +1388,19 @@ pub struct Window {
     element_opacity: f32,
     /// Grove: paint-phase scale + translation transform (`with_element_transform`, Patch 18).
     element_transform: Option<(f32, Point<Pixels>)>,
+    /// Grove: active dilated viewport cull rect inside scroll containers.
+    scroll_cull_rect: Option<Bounds<Pixels>>,
+    /// Grove: nesting depth of `Visibility::Hidden` ancestors during prepaint.
+    pub(crate) visibility_hidden_depth: u32,
+    /// Grove: tab-stop operations captured during prepaint inside scroll containers so
+    /// paint-culled off-screen children preserve keyboard Tab order.
+    pub(crate) prepaint_tab_stops: Vec<tab_stop::TabStopOperation>,
     /// Grove: when true, `paint_quad` skips device-pixel snapping (Patch 41-core).
     exact_geometry: bool,
     /// Grove: count of `on_next_frame` calls for `frames_asked()` (Patch 112).
     next_frame_asks: Cell<u64>,
     pub(crate) text_selection: crate::text_selection::TextSelectionWindowState,
-    pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
+    pub(crate) prepaint_group_hover: SmallVec<[(SharedString, HitboxId, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2571,6 +2597,9 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             element_transform: None,
+            scroll_cull_rect: None,
+            visibility_hidden_depth: 0,
+            prepaint_tab_stops: Vec::new(),
             exact_geometry: false,
             next_frame_asks: Cell::new(0),
             text_selection: crate::text_selection::TextSelectionWindowState::default(),
@@ -4179,6 +4208,10 @@ impl Window {
         }
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
+        self.rendered_frame.active_interactive_count = 0;
+        self.rendered_frame.tooltip_request_count = 0;
+        self.prepaint_tab_stops.clear();
+        self.visibility_hidden_depth = 0;
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
@@ -4788,7 +4821,15 @@ impl Window {
                 let draw_id = self.rendered_frame.active_deferred_draws[index];
                 let element = self.rendered_frame.deferred_draws[draw_id].element.take();
                 if let Some(mut element) = element {
-                    let (parent_node, current_view, rem_size, absolute_offset, content_mask) = {
+                    let (
+                        parent_node,
+                        current_view,
+                        rem_size,
+                        absolute_offset,
+                        content_mask,
+                        hitbox_stack,
+                        hover_groups,
+                    ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
                             .clone_from(&deferred_draw.element_id_stack);
@@ -4800,6 +4841,8 @@ impl Window {
                             deferred_draw.rem_size,
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
+                            deferred_draw.hitbox_stack.clone(),
+                            deferred_draw.hover_groups.clone(),
                         )
                     };
                     self.rendered_frame
@@ -4808,12 +4851,17 @@ impl Window {
                     let layout_start = self.text_system.layout_index();
                     let record_id = self.rendered_frame.records.begin_standalone_prepaint();
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_content_mask(content_mask, |window| {
-                                        element.prepaint(window, cx);
-                                    });
+                        self.within_deferred_context(&hitbox_stack, &hover_groups, cx, |window, cx| {
+                            window.with_rendered_view(current_view, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.with_content_mask(content_mask, |window| {
+                                                element.prepaint(window, cx);
+                                            });
+                                        },
+                                    );
                                 });
                             });
                         });
@@ -4870,7 +4918,7 @@ impl Window {
                 .expect("prepainted deferred draw must have a record");
 
             if let Some(mut element) = element {
-                let (parent_node, current_view, content_mask, rem_size) = {
+                let (parent_node, current_view, content_mask, rem_size, hitbox_stack, hover_groups) = {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -4879,6 +4927,8 @@ impl Window {
                         deferred_draw.current_view,
                         deferred_draw.content_mask,
                         deferred_draw.rem_size,
+                        deferred_draw.hitbox_stack.clone(),
+                        deferred_draw.hover_groups.clone(),
                     )
                 };
                 self.rendered_frame
@@ -4887,13 +4937,20 @@ impl Window {
                 let layout_start = self.text_system.layout_index();
                 let accessed_entities = self.record_paint(record_id, |window| {
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        window.with_rendered_view(current_view, |window| {
-                            window.with_content_mask(content_mask, |window| {
-                                window.with_rem_size(Some(rem_size), |window| {
-                                    element.paint(window, cx);
+                        window.within_deferred_context(
+                            &hitbox_stack,
+                            &hover_groups,
+                            cx,
+                            |window, cx| {
+                                window.with_rendered_view(current_view, |window| {
+                                    window.with_content_mask(content_mask, |window| {
+                                        window.with_rem_size(Some(rem_size), |window| {
+                                            element.paint(window, cx);
+                                        });
+                                    });
                                 });
-                            });
-                        });
+                            },
+                        );
                     });
                     accessed_entities
                 });
@@ -4989,8 +5046,8 @@ impl Window {
                 self.prepaint_group_hover
                     .iter()
                     .rev()
-                    .find(|(group, _, _)| group == name)
-                    .map(|(_, depth, contains_mouse)| (*depth, *contains_mouse))
+                    .find(|(group, _, _, _)| group == name)
+                    .map(|(_, _, depth, contains_mouse)| (*depth, *contains_mouse))
             },
         )
     }
@@ -5103,10 +5160,62 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
+        self.rendered_frame.tooltip_request_count += 1;
         self.rendered_frame
             .records
             .push_tooltip_request(TooltipRequest { id, tooltip });
         id
+    }
+
+    pub(crate) fn scroll_cull_rect(&self) -> Option<Bounds<Pixels>> {
+        self.scroll_cull_rect
+    }
+
+    pub(crate) fn has_element_transform(&self) -> bool {
+        self.element_transform.is_some()
+    }
+
+    pub(crate) fn with_scroll_cull_rect<R>(
+        &mut self,
+        rect: Bounds<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.scroll_cull_rect;
+        self.scroll_cull_rect = Some(match prev {
+            Some(existing) => existing.intersect(&rect),
+            None => rect,
+        });
+        let result = f(self);
+        self.scroll_cull_rect = prev;
+        result
+    }
+
+    /// Whether `id` is hovered in the current frame's hitbox tree at the current
+    /// mouse position, applying `BlockMouse` and `BlockMouseExceptScroll` occlusion.
+    pub(crate) fn is_hitbox_hovered_in_next_frame(&self, id: HitboxId) -> Option<bool> {
+        let position = self.mouse_position;
+        let mut occluded = false;
+        let mut result = None;
+        self.rendered_frame.records.hitboxes_rev(|hitbox| {
+            let contains = hitbox
+                .bounds
+                .intersect(&hitbox.content_mask.bounds)
+                .contains(&position);
+            if hitbox.id == id {
+                result = Some(contains && !occluded);
+                return ControlFlow::Break(());
+            }
+            if contains
+                && matches!(
+                    hitbox.behavior,
+                    HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll
+                )
+            {
+                occluded = true;
+            }
+            ControlFlow::Continue(())
+        });
+        result
     }
 
     /// Invoke the given function with the given content mask after intersecting it
@@ -5581,9 +5690,48 @@ impl Window {
             prepaint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
             paint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
             accessed_entities: FxHashSet::default(),
+            hitbox_stack: self.hitbox_stack.iter().copied().collect(),
+            hover_groups: self
+                .prepaint_group_hover
+                .iter()
+                .map(|(name, id, _, contains_mouse)| (name.clone(), *id, *contains_mouse))
+                .collect(),
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
         self.rendered_frame.active_deferred_draws.push(draw_id);
+    }
+
+    fn within_deferred_context<R>(
+        &mut self,
+        hitbox_stack: &[HitboxId],
+        hover_groups: &[(SharedString, HitboxId, bool)],
+        cx: &mut App,
+        f: impl FnOnce(&mut Self, &mut App) -> R,
+    ) -> R {
+        let saved_stack = mem::replace(
+            &mut self.hitbox_stack,
+            hitbox_stack.iter().copied().collect(),
+        );
+        let saved_prepaint_groups = mem::take(&mut self.prepaint_group_hover);
+        let depth = self.rendered_frame.records.depth() as u32;
+        for (name, id, contains_mouse) in hover_groups {
+            self.prepaint_group_hover
+                .push((name.clone(), *id, depth, *contains_mouse));
+            crate::elements::GroupHitboxes::push_id(
+                name.clone(),
+                *id,
+                *contains_mouse,
+                self,
+                cx,
+            );
+        }
+        let result = f(self, cx);
+        for (name, _, _) in hover_groups.iter().rev() {
+            crate::elements::GroupHitboxes::pop_id(name, cx);
+        }
+        self.hitbox_stack = saved_stack;
+        self.prepaint_group_hover = saved_prepaint_groups;
+        result
     }
 
     /// Creates a new painting layer. A "layer" is a batch of geometry that are
@@ -7111,6 +7259,7 @@ impl Window {
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
+                self.mouse_position = mouse_exited.position;
                 PlatformInput::MouseExited(mouse_exited)
             }
             PlatformInput::ModifiersChanged(modifiers_changed) => {
@@ -8557,7 +8706,7 @@ impl Window {
     }
 
     /// Grove: the last completed frame's scene (Patch 52).
-    #[cfg(feature = "lab")]
+    #[cfg(any(feature = "lab", feature = "test-support"))]
     pub fn lab_scene(&self) -> &Scene {
         &self.rendered_frame.scene
     }
@@ -9018,6 +9167,10 @@ impl Window {
 
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
+        self.rendered_frame.active_interactive_count = 0;
+        self.rendered_frame.tooltip_request_count = 0;
+        self.prepaint_tab_stops.clear();
+        self.visibility_hidden_depth = 0;
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
