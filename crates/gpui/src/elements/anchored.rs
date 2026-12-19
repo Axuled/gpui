@@ -286,9 +286,16 @@ impl Element for Anchored {
             self.offset,
         );
 
-        let limits = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
+        let viewport = window.viewport_size();
+        let covers_window =
+            desired.size.width >= viewport.width && desired.size.height >= viewport.height;
+        let limits = if covers_window {
+            Bounds {
+                origin: Point::default(),
+                size: viewport,
+            }
+        } else {
+            crate::float_limits(window, cx)
         };
 
         if let Placement::Attached { target, mut corner } = self.placement {
@@ -373,20 +380,20 @@ impl Element for Anchored {
 
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
         // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
-        if desired.right() > limits.right() {
-            desired.origin.x -= desired.right() - limits.right() + edges.right;
+        if desired.right() > limits.right() - edges.right {
+            desired.origin.x = limits.right() - edges.right - desired.size.width;
         }
-        if desired.left() < limits.left() {
-            desired.origin.x = limits.origin.x + edges.left;
+        if desired.left() < limits.left() + edges.left {
+            desired.origin.x = limits.left() + edges.left;
         }
 
         // Snap the vertical edges of the anchored element to the vertical edges of the window if
         // its vertical bounds overflow, aligning to the top if it is taller than the limits.
-        if desired.bottom() > limits.bottom() {
-            desired.origin.y -= desired.bottom() - limits.bottom() + edges.bottom;
+        if desired.bottom() > limits.bottom() - edges.bottom {
+            desired.origin.y = limits.bottom() - edges.bottom - desired.size.height;
         }
-        if desired.top() < limits.top() {
-            desired.origin.y = limits.origin.y + edges.top;
+        if desired.top() < limits.top() + edges.top {
+            desired.origin.y = limits.top() + edges.top;
         }
 
         let offset = desired.origin - bounds.origin;

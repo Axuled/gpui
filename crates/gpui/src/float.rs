@@ -146,7 +146,12 @@ pub fn float_limits(window: &Window, cx: &App) -> Bounds<Pixels> {
     let Some(display) = window.display(cx) else {
         return view;
     };
-    let screen = display.bounds();
+    let visible = display.visible_bounds();
+    let screen = if visible.size.width > px(0.) && visible.size.height > px(0.) {
+        visible
+    } else {
+        display.bounds()
+    };
     let at = window.bounds().origin;
     let monitor = Bounds {
         origin: point(screen.origin.x - at.x, screen.origin.y - at.y),
