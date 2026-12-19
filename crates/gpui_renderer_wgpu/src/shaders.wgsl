@@ -571,7 +571,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
         }
         case 4u: {
             let center = bounds.origin + vec2<f32>(background.solid.h, background.solid.s) * bounds.size;
-            let radii = vec2<f32>(background.solid.l, background.solid.a) * bounds.size;
+            let radii = max(vec2<f32>(background.solid.l, background.solid.a) * bounds.size, vec2<f32>(1e-6, 1e-6));
             let progress = length((position - center) / radii);
             color = dither_gradient(gradient_at(prepared, background, progress), position);
         }
@@ -1582,7 +1582,7 @@ struct MonoSpriteVarying {
     @location(2) @interpolate(flat) tile_texel_centers: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
     @location(4) @interpolate(flat) rounded_clip: u32,
-    @location(5) @interpolate(flat) stroke_floor: f32,
+    @location(5) @interpolate(flat) is_text: u32,
 }
 
 @vertex
@@ -1598,7 +1598,7 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     out.rounded_clip = sprite.rounded_clip;
-    out.stroke_floor = select(0.0, gamma_params.text_stroke_firmness, sprite.is_text != 0u);
+    out.is_text = sprite.is_text;
     return out;
 }
 
@@ -1608,7 +1608,8 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     let sample = textureSample(t_sprite, s_sprite, tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, input.stroke_floor, gamma_params.gamma_ratios);
+    let stroke_floor = select(0.0, gamma_params.text_stroke_firmness, input.is_text != 0u);
+    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, stroke_floor, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {

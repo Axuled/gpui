@@ -474,7 +474,7 @@ float4 background_color(PreparedBackground prepared, Background background, Boun
         }
         case 4: {
             float2 center = bounds.origin + float2(background.solid.h, background.solid.s) * bounds.size;
-            float2 radii = float2(background.solid.l, background.solid.a) * bounds.size;
+            float2 radii = max(float2(background.solid.l, background.solid.a) * bounds.size, float2(1e-6, 1e-6));
             float progress = length((position - center) / radii);
             color = dither_gradient(gradient_at(prepared, background, progress), position);
             break;

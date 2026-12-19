@@ -745,6 +745,8 @@ fragment float4 monochrome_sprite_fragment(
   float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
                                input.tile_texel_centers.zw);
   float4 sample = atlas_texture.sample(atlas_texture_sampler, tile_position);
+  // `text_stroke_firmness == 0.0` is a no-op; positive values firm text glyphs
+  // (`is_text != 0u`) equally while leaving icons unchanged.
   float alpha = sample.a;
   if (input.is_text != 0u && *text_stroke_firmness > 0.0) {
     float k = *text_stroke_firmness;
@@ -1446,7 +1448,9 @@ float4 background_color(PreparedBackground prepared, Background background,
     case 4: {
       float2 center =
           origin + float2(background.solid.h, background.solid.s) * size;
-      float2 radii = float2(background.solid.l, background.solid.a) * size;
+      float2 radii =
+          max(float2(background.solid.l, background.solid.a) * size,
+              float2(1e-6, 1e-6));
       float progress = length((position - center) / radii);
       color = dither_gradient(
           gradient_at(prepared, background, progress, gradient_stops),

@@ -4855,6 +4855,7 @@ impl Window {
                         rem_size,
                         absolute_offset,
                         content_mask,
+                        rounded_clips,
                         hitbox_stack,
                         hover_groups,
                     ) = {
@@ -4869,6 +4870,7 @@ impl Window {
                             deferred_draw.rem_size,
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
+                            deferred_draw.rounded_clips.clone(),
                             deferred_draw.hitbox_stack.clone(),
                             deferred_draw.hover_groups.clone(),
                         )
@@ -4878,6 +4880,8 @@ impl Window {
                         .set_active_node(parent_node);
                     let layout_start = self.text_system.layout_index();
                     let record_id = self.rendered_frame.records.begin_standalone_prepaint();
+                    let saved_rounded_clips = self.rounded_clip_stack.len();
+                    self.rounded_clip_stack.extend_from_slice(&rounded_clips);
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.within_deferred_context(&hitbox_stack, &hover_groups, cx, |window, cx| {
                             window.with_rendered_view(current_view, |window| {
@@ -4894,6 +4898,7 @@ impl Window {
                             });
                         });
                     });
+                    self.rounded_clip_stack.truncate(saved_rounded_clips);
                     self.rendered_frame.records.end_record();
                     let prepaint_layouts = (
                         self.rendered_frame.records.generation(),
