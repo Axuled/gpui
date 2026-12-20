@@ -3769,6 +3769,12 @@ impl Window {
         self.scale_factor
     }
 
+    /// Grove: zooms everything in this window by `zoom` on top of the
+    /// monitor's DPI (the live UI scale setting). Ignored outside 0.5..=3.0.
+    pub fn set_zoom(&self, zoom: f32) {
+        self.platform_window.set_zoom(zoom);
+    }
+
     /// Overrides the display scale factor for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_scale_factor(&mut self, scale_factor: f32) {

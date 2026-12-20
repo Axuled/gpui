@@ -161,6 +161,7 @@ struct WindowsWindowState {
     appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
     scale_factor: Cell<f32>,
+    zoom: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
     callbacks: Callbacks,
@@ -264,6 +265,7 @@ impl WindowsWindowState {
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
+            zoom: Cell::new(1.),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
             callbacks,
@@ -1273,6 +1275,31 @@ impl PlatformWindow for WindowsWindow {
 
     fn scale_factor(&self) -> f32 {
         self.state.scale_factor.get()
+    }
+
+    fn set_zoom(&self, zoom: f32) {
+        if scale_override().is_some() || !zoom.is_finite() || !(0.5..=3.).contains(&zoom) {
+            return;
+        }
+        self.state.zoom.set(zoom);
+        let this = self.inner.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                if this.destroyed.get() || scale_override().is_some() {
+                    return;
+                }
+                // SAFETY: `this.hwnd` is live on the owning UI thread.
+                let dpi =
+                    unsafe { GetDpiForWindow(this.hwnd) } as f32 / USER_DEFAULT_SCREEN_DPI as f32;
+                let scale = dpi * this.state.zoom.get();
+                if scale != this.state.scale_factor.get() {
+                    this.state.scale_factor.set(scale);
+                    this.state.direct_manipulation.set_scale_factor(scale);
+                    this.handle_size_change(false);
+                }
+            })
+            .detach();
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -5075,6 +5102,31 @@ mod tests {
             point(DevicePixels(frame.left), DevicePixels(frame.top)),
             point(DevicePixels(frame.right), DevicePixels(frame.bottom)),
         )
+    }
+
+    #[test]
+    fn set_zoom_scales_window_and_rejects_out_of_range() -> anyhow::Result<()> {
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(platform, gpui::WindowBounds::Windowed, None, async |cx, _, _| {
+            let base = cx.update(|window, _| window.scale_factor()).unwrap();
+            update_and_wait(cx, |window| window.set_zoom(1.25)).await;
+            let zoomed = cx.update(|window, _| window.scale_factor()).unwrap();
+            assert!((zoomed - base * 1.25).abs() < 1e-3, "base={base}, zoomed={zoomed}");
+
+            // Out-of-range and non-finite zoom values are ignored.
+            update_and_wait(cx, |window| {
+                window.set_zoom(0.1);
+                window.set_zoom(5.0);
+                window.set_zoom(f32::NAN);
+            })
+            .await;
+            let unchanged = cx.update(|window, _| window.scale_factor()).unwrap();
+            assert!((unchanged - zoomed).abs() < 1e-3);
+
+            update_and_wait(cx, |window| window.set_zoom(1.0)).await;
+            let restored = cx.update(|window, _| window.scale_factor()).unwrap();
+            assert!((restored - base).abs() < 1e-3);
+        })
     }
 
     fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {

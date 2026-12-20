@@ -1393,6 +1393,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         ));
     }
     fn scale_factor(&self) -> f32;
+    /// Grove: multiplies the display's scale by `zoom` (e.g. live UI scale).
+    /// No-op on platforms that don't implement per-window zoom.
+    fn set_zoom(&self, _zoom: f32) {}
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;

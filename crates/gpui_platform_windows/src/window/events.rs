@@ -209,7 +209,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_change(&self, should_resize_renderer: bool) {
+    pub(super) fn handle_size_change(&self, should_resize_renderer: bool) {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
@@ -979,7 +979,7 @@ impl WindowsWindowInner {
 
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = crate::window::scale_override()
-            .unwrap_or(new_dpi / USER_DEFAULT_SCREEN_DPI as f32);
+            .unwrap_or(new_dpi / USER_DEFAULT_SCREEN_DPI as f32 * self.state.zoom.get());
         self.state.scale_factor.set(new_scale_factor);
         self.state
             .border_offset
