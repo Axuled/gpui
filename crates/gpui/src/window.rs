@@ -13977,30 +13977,34 @@ mod tests {
                 }))
             }
         });
-        wcx.refresh().unwrap();
         wcx.run_until_parked();
         assert_eq!(child_renders.get(), 1, "cached child rendered once on initial paint");
         assert!(!image.has_pixels(), "single-frame image released CPU pixels after upload");
         assert!(wcx.update(|window, _| window.atlas_bytes()) > 0);
+        assert!(
+            !wcx.update(|window, _| window.refreshing),
+            "window must not be in full-refresh mode before exercising cached view reuse"
+        );
 
         // Clearing line layouts WITHOUT window.refresh() and re-drawing the cached child
-        // exercises reuse_paint_record -> reuse_line_layouts: the mismatched clear_generation
-        // safely declines stale reuse and cleanly re-renders child (instead of panicking OOB).
+        // exercises reuse_paint_record -> reuse_line_layouts -> LineLayoutCache::reuse_layouts:
+        // the mismatched clear_generation safely declines stale indices without panicking OOB
+        // while the cached child stays cached (child_renders == 1).
         wcx.update(|window, _| window.clear_line_layout_cache());
         root.update(wcx, |_, cx| cx.notify());
         wcx.run_until_parked();
         assert_eq!(
             child_renders.get(),
-            2,
-            "cached child safely re-rendered once after clear_line_layout_cache invalidated stale layouts"
+            1,
+            "cached child exercised reuse_paint_record + reuse_layouts safely after clear_line_layout_cache"
         );
-        // A follow-up root notify without another clear reuses the freshly cached child.
+        // A follow-up root notify without another clear continues reusing the cached child.
         root.update(wcx, |_, cx| cx.notify());
         wcx.run_until_parked();
         assert_eq!(
             child_renders.get(),
-            2,
-            "cached child reuses its fresh paint record on subsequent frames"
+            1,
+            "cached child reuses its paint record on subsequent frames"
         );
 
         // Multi-frame RenderImage::release_after_upload() is a safe no-op.

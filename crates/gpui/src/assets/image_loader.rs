@@ -125,10 +125,7 @@ impl Asset for ReleasingImageAssetLoader {
         async move {
             let image = inner.await?;
             match Arc::try_unwrap(image) {
-                Ok(owned) if owned.frame_count() == 1 && owned.svg.is_none() => {
-                    Ok(Arc::new(owned.release_after_upload()))
-                }
-                Ok(owned) => Ok(Arc::new(owned)),
+                Ok(owned) => Ok(Arc::new(owned.release_after_upload())),
                 Err(shared) => Ok(shared),
             }
         }
