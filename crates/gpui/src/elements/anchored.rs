@@ -258,6 +258,9 @@ impl Element for Anchored {
             if done {
                 return None;
             }
+            let scale = window.scale_factor().max(0.5);
+            let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+            let shift = point(snap(shift.x), snap(shift.y));
             window.request_animation_frame();
             return Some((opacity, shift));
         }

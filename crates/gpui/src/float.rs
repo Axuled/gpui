@@ -68,11 +68,19 @@ pub struct MenuMotion {
     pub slide: Pixels,
 }
 
+/// Initial opacity on frame 0 so opening menus appear softly visible immediately
+/// instead of wasting frame 0 on an invisible 0.0 opacity frame.
+const MENU_INITIAL_OPACITY: f32 = 0.28;
+
 impl MenuMotion {
     /// Returns `(opacity, offset, finished)` at `since` after opening on `side`.
     pub fn opening(&self, side: Side, since: Duration) -> (f32, Point<Pixels>, bool) {
-        let t = (since.as_secs_f32() / self.over.as_secs_f32().max(0.001)).min(1.);
+        if self.over.is_zero() {
+            return (1., Point::default(), true);
+        }
+        let t = (since.as_secs_f32() / self.over.as_secs_f32()).clamp(0., 1.);
         let eased = 1. - (1. - t).powi(3);
+        let opacity = MENU_INITIAL_OPACITY + (1. - MENU_INITIAL_OPACITY) * eased;
         let left = self.slide * (1. - eased);
         let shift = match side {
             Side::Below => point(px(0.), -left),
@@ -80,7 +88,7 @@ impl MenuMotion {
             Side::Right => point(-left, px(0.)),
             Side::Left => point(left, px(0.)),
         };
-        (eased, shift, t >= 1.)
+        (opacity, shift, t >= 1.)
     }
 }
 
@@ -289,5 +297,41 @@ mod tests {
         assert_eq!(side, Side::Above);
         assert_eq!(placed.origin.y, px(170. - 6. - 60.));
         assert_eq!(placed.right(), px(300. - 8.));
+    }
+
+    #[test]
+    fn menu_motion_starts_visibly_on_frame_zero_and_settles_smoothly() {
+        let motion = MenuMotion {
+            over: Duration::from_millis(120),
+            slide: px(3.),
+        };
+        let (op0, shift0, done0) = motion.opening(Side::Below, Duration::ZERO);
+        assert!((0.25..=0.35).contains(&op0), "frame 0 must be softly visible, got {op0}");
+        assert_eq!(shift0, point(px(0.), px(-3.)));
+        assert!(!done0);
+
+        let (op_mid, shift_mid, done_mid) =
+            motion.opening(Side::Above, Duration::from_millis(60));
+        assert!(op_mid > op0 && op_mid < 1.0, "midpoint opacity={op_mid}");
+        assert!(shift_mid.y > px(0.) && shift_mid.y < px(3.));
+        assert!(!done_mid);
+
+        let (op_end, shift_end, done_end) =
+            motion.opening(Side::Left, Duration::from_millis(120));
+        assert_eq!(op_end, 1.0);
+        assert_eq!(shift_end, point(px(0.), px(0.)));
+        assert!(done_end);
+
+        let (_, shift_right, _) = motion.opening(Side::Right, Duration::ZERO);
+        assert_eq!(shift_right, point(px(-3.), px(0.)));
+
+        let zero = MenuMotion {
+            over: Duration::ZERO,
+            slide: px(3.),
+        };
+        assert_eq!(
+            zero.opening(Side::Below, Duration::ZERO),
+            (1.0, point(px(0.), px(0.)), true)
+        );
     }
 }
