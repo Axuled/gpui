@@ -108,6 +108,30 @@ impl Asset for ImageAssetLoader {
     }
 }
 
+/// An image loader identical to [`ImageAssetLoader`] that marks decoded raster frames
+/// with [`RenderImage::release_after_upload`] so CPU pixel buffers drop after GPU upload.
+#[derive(Clone)]
+pub(crate) enum ReleasingImageAssetLoader {}
+
+impl Asset for ReleasingImageAssetLoader {
+    type Source = Resource;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let inner = ImageAssetLoader::load(source, cx);
+        async move {
+            let image = inner.await?;
+            match Arc::try_unwrap(image) {
+                Ok(owned) => Ok(Arc::new(owned.release_after_upload())),
+                Err(shared) => Ok(shared),
+            }
+        }
+    }
+}
+
 async fn fetch_remote_image(
     client: Arc<dyn HttpClient>,
     uri: &SharedUri,

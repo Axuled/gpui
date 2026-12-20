@@ -1699,6 +1699,10 @@ impl LineLayoutCache {
         result
     }
 
+    pub(super) fn clear(&self) {
+        *self.state.borrow_mut() = LineLayoutCacheState::default();
+    }
+
     fn clear_if_font_generation_changed(&self) -> usize {
         let font_generation = self.font_generation.load(Ordering::Acquire);
         if self.cached_font_generation.load(Ordering::Acquire) == font_generation {

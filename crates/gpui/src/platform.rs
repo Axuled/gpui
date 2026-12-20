@@ -1457,6 +1457,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     fn schedule_frame(&self) {}
+    /// Releases transient GPU scratch targets and hints the graphics driver to trim
+    /// unused memory while keeping the swap chain alive for flicker-free restore.
+    fn trim_gpu_memory(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
@@ -2172,6 +2175,16 @@ pub trait PlatformAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
+    /// Total GPU texture bytes currently allocated across all live atlas textures.
+    fn total_bytes(&self) -> usize {
+        0
+    }
+
+    /// Total GPU texture bytes currently allocated for non-image (glyph and SVG) textures.
+    fn non_image_bytes(&self) -> usize {
+        0
+    }
+
     /// Returns `true` if the atlas was cleared or any glyph tile was removed
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
@@ -2195,6 +2208,14 @@ pub trait AtlasBackend {
     fn remove(&mut self, tile: AtlasTile);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
+
+    fn total_bytes(&self) -> usize {
+        0
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        0
+    }
 }
 
 #[doc(hidden)]
@@ -2285,6 +2306,18 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
+                if !is_image && self.backend.non_image_bytes() >= MAX_NON_IMAGE_ATLAS_BYTES {
+                    let key = entry.key().clone();
+                    drop(entry);
+                    self.remove_where(|existing| {
+                        matches!(existing, AtlasKey::Glyph(_) | AtlasKey::Svg(_))
+                    });
+                    let tile = self.backend.insert(key.texture_kind(), false, size, &bytes)?;
+                    return Ok(Some(*self.tiles_by_key.entry(key).or_insert(AtlasEntry {
+                        tile,
+                        svg_size,
+                    })));
+                }
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
@@ -2322,7 +2355,19 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.backend.texture_bytes(texture_id)
     }
+
+    pub fn total_bytes(&self) -> usize {
+        self.backend.total_bytes()
+    }
+
+    pub fn non_image_bytes(&self) -> usize {
+        self.backend.non_image_bytes()
+    }
 }
+
+/// High-water cap (24 MiB) for non-image (glyph + SVG) atlas textures so multi-hour
+/// sessions with varied fonts, emoji, zoom, or icons cannot grow GPU memory unboundedly.
+pub(crate) const MAX_NON_IMAGE_ATLAS_BYTES: usize = 24 * 1024 * 1024;
 
 /// A sprite atlas for windows without a GPU. It hands out uniquely identified
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
@@ -2347,14 +2392,14 @@ impl Default for HeadlessAtlas {
 #[derive(Default)]
 pub struct HeadlessAtlasBackend {
     next_id: u32,
-    texture_bytes: FxHashMap<AtlasTextureId, usize>,
+    texture_bytes: FxHashMap<AtlasTextureId, (usize, bool)>,
 }
 
 impl AtlasBackend for HeadlessAtlasBackend {
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
-        _is_image: bool,
+        is_image: bool,
         size: Size<DevicePixels>,
         _bytes: &[u8],
     ) -> Result<AtlasTile> {
@@ -2372,7 +2417,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
         let bytes = (size.width.0.max(0) as usize)
             .saturating_mul(size.height.0.max(0) as usize)
             .saturating_mul(bytes_per_pixel);
-        self.texture_bytes.insert(texture_id, bytes);
+        self.texture_bytes.insert(texture_id, (bytes, is_image));
         Ok(AtlasTile {
             texture_id,
             tile_id: TileId(tile_id),
@@ -2389,7 +2434,22 @@ impl AtlasBackend for HeadlessAtlasBackend {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.texture_bytes.get(&texture_id).copied().unwrap_or(0)
+        self.texture_bytes
+            .get(&texture_id)
+            .map_or(0, |(bytes, _)| *bytes)
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.texture_bytes
+            .values()
+            .fold(0usize, |acc, (bytes, _)| acc.saturating_add(*bytes))
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        self.texture_bytes
+            .values()
+            .filter(|(_, is_image)| !is_image)
+            .fold(0usize, |acc, (bytes, _)| acc.saturating_add(*bytes))
     }
 }
 
@@ -2420,6 +2480,14 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.state.borrow().texture_bytes(texture_id)
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.state.borrow().total_bytes()
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        self.state.borrow().non_image_bytes()
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -4017,6 +4085,39 @@ mod atlas_tests {
         state.clear(|_| {});
         assert!(invalidated.take());
         assert!(!invalidated.take());
+        Ok(())
+    }
+
+    #[test]
+    fn high_water_cap_evicts_glyphs_and_svgs_while_preserving_images() -> Result<()> {
+        let atlas = HeadlessAtlas::default();
+        let img = image_key(99);
+        let tile_size = size(DevicePixels(64), DevicePixels(64));
+        let mut build_img = || Ok(Some((tile_size, Cow::Borrowed(&[][..]))));
+        atlas.get_or_insert_with(img.clone(), &mut build_img)?;
+
+        // Each 1024x1024 subpixel glyph entry reports 4 MiB in HeadlessAtlasBackend.
+        let big_glyph = size(DevicePixels(1024), DevicePixels(1024));
+        for glyph_id in 1..=7 {
+            let key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(glyph_id),
+                font_size: px(14.),
+                subpixel_variant: Point::default(),
+                scale_factor: 2.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            });
+            atlas.get_or_insert_with(key, &mut || Ok(Some((big_glyph, Cow::Borrowed(&[][..])))))?;
+        }
+        assert!(atlas.take_glyphs_invalidated(), "crossing high-water cap invalidates glyphs");
+        assert!(
+            atlas.non_image_bytes() < MAX_NON_IMAGE_ATLAS_BYTES,
+            "non-image bytes must stay below cap after sweep: {}",
+            atlas.non_image_bytes()
+        );
+        assert!(atlas.contains(&img), "image tiles must be preserved when sweeping glyph/SVG atlas");
         Ok(())
     }
 }

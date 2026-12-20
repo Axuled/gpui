@@ -997,6 +997,11 @@ impl WindowTextSystem {
         }
     }
 
+    /// Clears all cached shaped line layouts (for example when minimizing a window).
+    pub fn clear_line_layout_cache(&self) {
+        self.line_layout_cache.clear();
+    }
+
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
         let generation = self.font_generation();

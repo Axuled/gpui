@@ -321,7 +321,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bench-support")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
         use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
 
@@ -421,6 +420,20 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(renderer.render_target(), first);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_gpu_memory_releases_depth_target_and_redraws_cleanly() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red()));
+        scene.finish();
+
+        let before = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+        renderer.renderer.trim_gpu_memory();
+        let after = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+        assert_eq!(before.as_bytes(), after.as_bytes());
         Ok(())
     }
 

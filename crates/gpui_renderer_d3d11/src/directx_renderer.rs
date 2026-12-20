@@ -58,8 +58,8 @@ use windows::{
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3,
+                IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -142,7 +142,7 @@ struct DirectXResources {
     swap_chain: Option<IDXGISwapChain1>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    depth_stencil_texture: ID3D11Texture2D,
+    depth_stencil_texture: Option<ID3D11Texture2D>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
     // Cached viewport
@@ -345,11 +345,21 @@ impl D3D11Renderer {
     }
 
     fn pre_draw(
-        &self,
+        &mut self,
         clear_color: &[f32; 4],
         depth_scale: f32,
         text_stroke_firmness: f32,
     ) -> Result<()> {
+        {
+            let devices = self.devices.as_ref().expect("devices missing");
+            let resources = self.resources.as_mut().expect("resources missing");
+            if resources.depth_stencil_texture.is_none() || resources.depth_stencil_view.is_none() {
+                let (depth_stencil_texture, depth_stencil_view) =
+                    create_depth_stencil_texture_and_view(&devices.device, self.width, self.height)?;
+                resources.depth_stencil_texture = Some(depth_stencil_texture);
+                resources.depth_stencil_view = depth_stencil_view;
+            }
+        }
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -1066,6 +1076,26 @@ impl D3D11Renderer {
     pub fn mark_drawable(&mut self) {
         self.skip_draws = false;
     }
+
+    /// Drops transient depth-stencil resources, flushes deferred D3D11 destructions, and
+    /// invokes `IDXGIDevice3::Trim()` while keeping the swap chain alive for flicker-free restore.
+    pub fn trim_gpu_memory(&mut self) {
+        let Some(devices) = self.devices.as_ref() else {
+            return;
+        };
+        if let Some(resources) = self.resources.as_mut() {
+            unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+            resources.depth_stencil_view.take();
+            resources.depth_stencil_texture.take();
+        }
+        unsafe {
+            devices.device_context.ClearState();
+            devices.device_context.Flush();
+        }
+        if let Ok(dxgi3) = devices.device.cast::<IDXGIDevice3>() {
+            unsafe { dxgi3.Trim() };
+        }
+    }
 }
 
 impl DirectXResources {
@@ -1111,7 +1141,7 @@ impl DirectXResources {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
-            depth_stencil_texture,
+            depth_stencil_texture: Some(depth_stencil_texture),
             depth_stencil_view,
             viewport,
         })
@@ -1133,7 +1163,7 @@ impl DirectXResources {
         ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.depth_stencil_texture = depth_stencil_texture;
+        self.depth_stencil_texture = Some(depth_stencil_texture);
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())

@@ -110,6 +110,12 @@ impl ImageSource {
                 if let Some(cache) = cache {
                     cache.load(resource, window, cx)
                 } else {
+                    if let Some(Ok(existing)) = window.get_asset::<ImgResourceLoader>(resource, cx)
+                        && existing.is_lost()
+                    {
+                        cx.remove_asset::<ImgResourceLoader>(resource);
+                        cx.drop_image(existing, Some(window));
+                    }
                     window.use_asset::<ImgResourceLoader>(resource, cx)
                 }
             }

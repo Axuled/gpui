@@ -136,6 +136,15 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn trim_gpu_memory(&mut self) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.trim_gpu_memory(),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
     pub(crate) fn gpu_specs(&self) -> Option<GpuSpecs> {
         match *self {
             #[cfg(feature = "d3d11")]

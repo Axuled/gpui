@@ -3263,6 +3263,40 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
+    /// Releases transient GPU scratch buffers (such as the D3D11 depth-stencil target) and hints
+    /// the graphics driver (`IDXGIDevice3::Trim` on Windows) to reclaim unused allocations while
+    /// keeping the swap chain alive so un-minimizing restores with zero flicker.
+    pub fn trim_gpu_memory(&mut self) {
+        self.platform_window.trim_gpu_memory();
+    }
+
+    /// Evicts cached glyph and SVG tiles from this window's sprite atlas and clears the window's
+    /// glyph raster lookup table so multi-hour sessions reclaim unused atlas textures cleanly.
+    pub fn trim_glyph_atlas(&mut self) {
+        self.sprite_atlas.remove_where(&mut |key| {
+            matches!(key, AtlasKey::Glyph(_) | AtlasKey::Svg(_))
+        });
+        self.sprite_atlas.take_glyphs_invalidated();
+        self.glyph_cache.clear();
+        self.refresh();
+    }
+
+    /// Clears all shaped line layouts cached for this window so retained paragraph strings and
+    /// glyph runs are released when minimizing or idling.
+    pub fn clear_line_layout_cache(&mut self) {
+        self.text_system.clear_line_layout_cache();
+    }
+
+    /// Returns total GPU texture bytes currently allocated in this window's sprite atlas.
+    pub fn atlas_bytes(&self) -> usize {
+        self.sprite_atlas.total_bytes()
+    }
+
+    /// Returns GPU texture bytes currently allocated for non-image (glyph and SVG) atlas sheets.
+    pub fn non_image_atlas_bytes(&self) -> usize {
+        self.sprite_atlas.non_image_bytes()
+    }
+
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
         self.rendered_frame.scene.advance_animations(elapsed);

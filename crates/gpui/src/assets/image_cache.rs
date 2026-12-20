@@ -76,6 +76,16 @@ impl ImageCacheItem {
         Self(CachedLoad::new(future, cx))
     }
 
+    /// Starts loading an image whose CPU-side pixel buffers are released immediately
+    /// after uploading to the GPU sprite atlas.
+    pub fn new_releasable(source: &Resource, cx: &mut App) -> Self {
+        let future = AssetLogger::<crate::assets::image_loader::ReleasingImageAssetLoader>::load(
+            source.clone(),
+            cx,
+        );
+        Self(CachedLoad::new(future, cx))
+    }
+
     /// Returns the cached result without subscribing to completion notifications.
     pub fn get(&self) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.0.get()
@@ -150,6 +160,14 @@ impl RetainAllImageCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let hash = hash(source);
+
+        if let Some(existing) = self.0.get(&hash)
+            && let Some(Ok(image)) = existing.get()
+            && image.is_lost()
+        {
+            self.0.remove(&hash);
+            cx.drop_image(image, Some(window));
+        }
 
         self.0
             .entry(hash)

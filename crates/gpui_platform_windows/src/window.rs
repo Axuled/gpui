@@ -1567,6 +1567,10 @@ impl PlatformWindow for WindowsWindow {
         self.request_vsync_frame();
     }
 
+    fn trim_gpu_memory(&self) {
+        self.state.renderer.borrow_mut().trim_gpu_memory();
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let window = Rc::downgrade(&self.inner);
         Some(Rc::new(move || {
