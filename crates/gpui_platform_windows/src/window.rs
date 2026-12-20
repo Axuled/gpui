@@ -206,6 +206,9 @@ struct WindowsWindowState {
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    /// Deliberately positioned far off-screen (headless/gallery renderers): exempt from
+    /// monitor-size `WM_GETMINMAXINFO` tracking clamps and taskbar activation.
+    off_screen: bool,
 }
 
 pub(crate) enum Activation {
@@ -237,6 +240,7 @@ impl WindowsWindowState {
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
         border_offset: WindowBorderOffset,
+        off_screen: bool,
     ) -> Result<Self> {
         let scale_factor = scale_override().unwrap_or_else(|| {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -293,6 +297,7 @@ impl WindowsWindowState {
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
+            off_screen,
         })
     }
 
@@ -569,6 +574,7 @@ impl WindowsWindowInner {
             context.min_size,
             context.appearance,
             context.border_offset.clone(),
+            context.off_screen,
         )?;
 
         Ok(Rc::new(Self {
@@ -605,7 +611,7 @@ impl WindowsWindowInner {
             .state
             .border_offset
             .window_rect_for_frame(frame, thickness);
-        if rect.right < -5_000 || rect.bottom < -5_000 {
+        if self.state.off_screen || rect.right < -5_000 || rect.bottom < -5_000 {
             // SAFETY: Positions a deliberately off-screen window directly without `SetWindowPlacement`
             // clamping it back onto a visible monitor.
             unsafe {
@@ -845,6 +851,7 @@ struct WindowCreateContext {
     modal_owner: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
+    off_screen: bool,
 }
 
 impl WindowResources {
@@ -951,7 +958,8 @@ impl WindowResources {
         if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
-        if deliberately_off_screen(params.window_bounds.get_bounds()) && !params.focus {
+        let off_screen = deliberately_off_screen(params.window_bounds.get_bounds());
+        if off_screen && !params.focus {
             dwexstyle = (dwexstyle & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         }
 
@@ -1017,6 +1025,7 @@ impl WindowResources {
             modal_owner,
             border_offset,
             restore,
+            off_screen,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -1223,6 +1232,11 @@ impl PlatformWindow for WindowsWindow {
                 if this.destroyed.get() {
                     return;
                 }
+                let flags = if this.state.off_screen {
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                } else {
+                    SWP_NOMOVE
+                };
                 // SAFETY: The window is still alive and this task runs on its UI thread.
                 unsafe {
                     SetWindowPos(
@@ -1232,7 +1246,7 @@ impl PlatformWindow for WindowsWindow {
                         0,
                         size.width.0 + left + right,
                         size.height.0 + top + bottom,
-                        SWP_NOMOVE,
+                        flags,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -2376,6 +2390,10 @@ fn rect_bounds(rect: RECT) -> Bounds<DevicePixels> {
 /// The display ID locates the maximized or fullscreen HWND, not necessarily
 /// its restore frame. Logical coordinates can overlap at different scales;
 /// prefer the target display, then the first matching monitor in enumeration order.
+/// Max track size for deliberately off-screen render windows: accommodates the full
+/// D3D11 16,384 px 2D texture limit plus any DPI-scaled window frame borders.
+pub(crate) const MAX_OFFSCREEN_TRACK_SIZE: i32 = 16_384 + 512;
+
 fn deliberately_off_screen(bounds: Bounds<Pixels>) -> bool {
     f32::from(bounds.right()) < -10_000. || f32::from(bounds.bottom()) < -10_000.
 }
@@ -5102,6 +5120,40 @@ mod tests {
             point(DevicePixels(frame.left), DevicePixels(frame.top)),
             point(DevicePixels(frame.right), DevicePixels(frame.bottom)),
         )
+    }
+
+    #[test]
+    fn off_screen_window_resizes_past_monitor_bounds() -> anyhow::Result<()> {
+        let primary = super::WindowsDisplay::primary_monitor()
+            .context("expected a primary display")?
+            .physical_bounds()
+            .size;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let initial_off_screen = |_centered: Bounds<gpui::Pixels>| {
+            gpui::WindowBounds::Windowed(Bounds::new(
+                point(px(-20_000.), px(-20_000.)),
+                size(px(400.), px(300.)),
+            ))
+        };
+        inspect_window_on(platform, initial_off_screen, None, async move |cx, hwnd, _| {
+            let scale = cx.update(|window, _| window.scale_factor()).unwrap();
+            let want_w = (primary.width.0 + 800).min(8192);
+            let want_h = (primary.height.0 + 600).min(8192);
+            let logical = size(px(want_w as f32 / scale), px(want_h as f32 / scale));
+            update_and_wait(cx, |window| window.resize(logical)).await;
+
+            let mut client = super::RECT::default();
+            // SAFETY: `hwnd` is the test's live HWND on the UI thread.
+            unsafe { super::GetClientRect(hwnd, &mut client) }.unwrap();
+            let got_w = client.right - client.left;
+            let got_h = client.bottom - client.top;
+            assert!(
+                (got_w - want_w).abs() <= 1 && (got_h - want_h).abs() <= 1,
+                "off-screen window clamped to {got_w}x{got_h} instead of {want_w}x{want_h} (monitor={}x{})",
+                primary.width.0,
+                primary.height.0
+            );
+        })
     }
 
     #[test]

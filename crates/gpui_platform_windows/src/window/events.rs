@@ -168,12 +168,21 @@ impl WindowsWindowInner {
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        let min_size = self.state.min_size?;
-        let scale_factor = self.state.scale_factor.get();
-        let boarder_offset = &self.state.border_offset;
-
-        unsafe {
-            let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
+        let min_size = self.state.min_size;
+        if min_size.is_none() && !self.state.off_screen {
+            return None;
+        }
+        // SAFETY: `WM_GETMINMAXINFO` supplies a valid writable `MINMAXINFO` pointer.
+        let minmax_info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+        if self.state.off_screen {
+            minmax_info.ptMaxTrackSize.x = crate::window::MAX_OFFSCREEN_TRACK_SIZE;
+            minmax_info.ptMaxTrackSize.y = crate::window::MAX_OFFSCREEN_TRACK_SIZE;
+            minmax_info.ptMaxSize.x = crate::window::MAX_OFFSCREEN_TRACK_SIZE;
+            minmax_info.ptMaxSize.y = crate::window::MAX_OFFSCREEN_TRACK_SIZE;
+        }
+        if let Some(min_size) = min_size {
+            let scale_factor = self.state.scale_factor.get();
+            let boarder_offset = &self.state.border_offset;
             minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
                 + boarder_offset.width_offset.get();
             minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
