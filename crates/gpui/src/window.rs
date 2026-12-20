@@ -13959,10 +13959,13 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 32, 32).release_after_upload());
+        let child_renders = Rc::new(Cell::new(0u32));
         let (root, wcx) = cx.add_window_view({
             let image = image.clone();
+            let child_renders = child_renders.clone();
             move |_, cx| {
                 let child = fn_view(cx, move |_, _| {
+                    child_renders.set(child_renders.get() + 1);
                     div()
                         .size(px(80.))
                         .child("Cached paragraph text")
@@ -13970,20 +13973,40 @@ mod tests {
                         .into_any_element()
                 });
                 FnView(Box::new(move |_, _| {
-                    div().size(px(100.)).child(child.clone()).into_any_element()
+                    div().size(px(100.)).child(cached_box(&child, 80.)).into_any_element()
                 }))
             }
         });
         wcx.refresh().unwrap();
         wcx.run_until_parked();
+        assert_eq!(child_renders.get(), 1, "cached child rendered once on initial paint");
         assert!(!image.has_pixels(), "single-frame image released CPU pixels after upload");
         assert!(wcx.update(|window, _| window.atlas_bytes()) > 0);
 
         // Clearing line layouts WITHOUT window.refresh() and re-drawing the cached child
-        // must never panic with an out-of-bounds slice in reuse_layouts.
+        // exercises reuse_paint_record -> reuse_line_layouts: the mismatched clear_generation
+        // safely declines stale reuse and cleanly re-renders child (instead of panicking OOB).
         wcx.update(|window, _| window.clear_line_layout_cache());
         root.update(wcx, |_, cx| cx.notify());
         wcx.run_until_parked();
+        assert_eq!(
+            child_renders.get(),
+            2,
+            "cached child safely re-rendered once after clear_line_layout_cache invalidated stale layouts"
+        );
+        // A follow-up root notify without another clear reuses the freshly cached child.
+        root.update(wcx, |_, cx| cx.notify());
+        wcx.run_until_parked();
+        assert_eq!(
+            child_renders.get(),
+            2,
+            "cached child reuses its fresh paint record on subsequent frames"
+        );
+
+        // Multi-frame RenderImage::release_after_upload() is a safe no-op.
+        let multi = crate::RenderImage::for_test(2, 16, 16).release_after_upload();
+        assert!(multi.has_pixels());
+        assert!(multi.as_bytes(0).is_some());
 
         // Dropping a visible image and flushing immediately evicts its atlas texture without
         // waiting for another frame.

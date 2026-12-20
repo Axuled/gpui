@@ -267,7 +267,12 @@ impl RenderImage {
 
     /// Grove: releases CPU-side pixel buffers once uploaded to a window's GPU
     /// atlas while keeping frame dimensions and durations intact (Patch 97).
+    /// Safe no-op for multi-frame animations and SVGs so animation cycling never
+    /// wipes subsequent frames.
     pub fn release_after_upload(mut self) -> Self {
+        if self.frame_count() != 1 || self.svg.is_some() {
+            return self;
+        }
         self.data = match self.data {
             PixelStore::Retained(frames) => {
                 PixelStore::Releasable(parking_lot::Mutex::new(Some(frames)))

@@ -350,6 +350,14 @@ impl PlatformAtlas for WgpuAtlas {
         self.state.borrow().texture_bytes(texture_id)
     }
 
+    fn total_bytes(&self) -> usize {
+        self.state.borrow().total_bytes()
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        self.state.borrow().non_image_bytes()
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
@@ -396,6 +404,14 @@ impl AtlasBackend for WgpuAtlasTextures {
         self.storage
             .get(texture_id)
             .map_or(0, |texture| texture.byte_size)
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.storage.sum_texture_bytes(|_| true)
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        self.storage.sum_texture_bytes(|tex| !tex.is_image)
     }
 }
 
@@ -616,6 +632,17 @@ impl WgpuAtlasStorage {
                 .textures
                 .iter()
                 .any(Option::is_some)
+    }
+
+    fn sum_texture_bytes(&self, predicate: impl Fn(&WgpuAtlasTexture) -> bool) -> usize {
+        self.monochrome_textures
+            .textures
+            .iter()
+            .chain(self.subpixel_textures.textures.iter())
+            .chain(self.polychrome_textures.textures.iter())
+            .flatten()
+            .filter(|tex| predicate(tex))
+            .fold(0usize, |acc, tex| acc.saturating_add(tex.byte_size))
     }
 }
 

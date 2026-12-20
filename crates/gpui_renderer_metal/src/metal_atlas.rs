@@ -161,6 +161,14 @@ impl PlatformAtlas for MetalAtlas {
         self.state.borrow().texture_bytes(texture_id)
     }
 
+    fn total_bytes(&self) -> usize {
+        self.state.borrow().total_bytes()
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        self.state.borrow().non_image_bytes()
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
@@ -240,9 +248,26 @@ impl AtlasBackend for MetalAtlasTextures {
         self.texture(texture_id)
             .map_or(0, |texture| texture.byte_size)
     }
+
+    fn total_bytes(&self) -> usize {
+        self.sum_texture_bytes(|_| true)
+    }
+
+    fn non_image_bytes(&self) -> usize {
+        self.sum_texture_bytes(|tex| !tex.is_image)
+    }
 }
 
 impl MetalAtlasTextures {
+    fn sum_texture_bytes(&self, predicate: impl Fn(&MetalAtlasTexture) -> bool) -> usize {
+        self.monochrome_textures
+            .textures
+            .iter()
+            .chain(self.polychrome_textures.textures.iter())
+            .flatten()
+            .filter(|tex| predicate(tex))
+            .fold(0usize, |acc, tex| acc.saturating_add(tex.byte_size))
+    }
     fn reclaim_tiles(&mut self, oldest: Option<u64>) {
         if self.oldest_at_last_reclaim == oldest {
             return;
