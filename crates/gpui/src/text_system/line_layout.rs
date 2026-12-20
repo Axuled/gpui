@@ -1098,6 +1098,9 @@ pub(super) struct LineLayoutCache {
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
     cached_font_generation: AtomicUsize,
+    /// Advances when [`Self::clear`] empties the frame caches so stale [`LineLayoutIndex`]
+    /// ranges from cached views never slice past empty `used_lines` vectors.
+    clear_generation: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -1349,6 +1352,7 @@ struct FrameCache {
 #[derive(Clone, Default)]
 pub(crate) struct LineLayoutIndex {
     font_generation: usize,
+    clear_generation: usize,
     lines_index: usize,
     wrapped_lines_index: usize,
 }
@@ -1365,15 +1369,18 @@ impl LineLayoutCache {
             platform_text_system,
             font_generation,
             cached_font_generation: AtomicUsize::new(cached_font_generation),
+            clear_generation: AtomicUsize::new(0),
         }
     }
 
     pub(super) fn layout_index(&self) -> LineLayoutIndex {
         let font_generation = self.clear_if_font_generation_changed();
+        let clear_generation = self.clear_generation.load(Ordering::Acquire);
         let state = self.state.borrow();
         let frame = &state.current_frame;
         LineLayoutIndex {
             font_generation,
+            clear_generation,
             lines_index: frame.used_lines.len(),
             wrapped_lines_index: frame.used_wrapped_lines.len(),
         }
@@ -1381,8 +1388,11 @@ impl LineLayoutCache {
 
     pub(super) fn reuse_layouts(&self, range: Range<LineLayoutIndex>) {
         let font_generation = self.clear_if_font_generation_changed();
+        let clear_generation = self.clear_generation.load(Ordering::Acquire);
         if range.start.font_generation != font_generation
             || range.end.font_generation != font_generation
+            || range.start.clear_generation != clear_generation
+            || range.end.clear_generation != clear_generation
         {
             return;
         }
@@ -1412,7 +1422,8 @@ impl LineLayoutCache {
 
     pub(super) fn truncate_layouts(&self, index: LineLayoutIndex) {
         let font_generation = self.clear_if_font_generation_changed();
-        if index.font_generation != font_generation {
+        let clear_generation = self.clear_generation.load(Ordering::Acquire);
+        if index.font_generation != font_generation || index.clear_generation != clear_generation {
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -1701,6 +1712,7 @@ impl LineLayoutCache {
 
     pub(super) fn clear(&self) {
         *self.state.borrow_mut() = LineLayoutCacheState::default();
+        self.clear_generation.fetch_add(1, Ordering::Release);
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {

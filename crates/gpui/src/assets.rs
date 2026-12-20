@@ -334,8 +334,9 @@ impl RenderImage {
     }
 
     /// Marks this image as needing re-decode because its pixels were already released.
-    pub(crate) fn mark_lost(&self) {
-        self.lost.store(true, SeqCst);
+    /// Returns `true` only on the first (`false -> true`) transition.
+    pub(crate) fn mark_lost(&self) -> bool {
+        !self.lost.swap(true, SeqCst)
     }
 
     /// Get the size of this image, in pixels.

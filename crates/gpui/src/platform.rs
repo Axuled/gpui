@@ -2306,18 +2306,6 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                if !is_image && self.backend.non_image_bytes() >= MAX_NON_IMAGE_ATLAS_BYTES {
-                    let key = entry.key().clone();
-                    drop(entry);
-                    self.remove_where(|existing| {
-                        matches!(existing, AtlasKey::Glyph(_) | AtlasKey::Svg(_))
-                    });
-                    let tile = self.backend.insert(key.texture_kind(), false, size, &bytes)?;
-                    return Ok(Some(*self.tiles_by_key.entry(key).or_insert(AtlasEntry {
-                        tile,
-                        svg_size,
-                    })));
-                }
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
@@ -4089,35 +4077,29 @@ mod atlas_tests {
     }
 
     #[test]
-    fn high_water_cap_evicts_glyphs_and_svgs_while_preserving_images() -> Result<()> {
+    fn headless_atlas_reports_total_and_non_image_bytes_separately() -> Result<()> {
         let atlas = HeadlessAtlas::default();
         let img = image_key(99);
         let tile_size = size(DevicePixels(64), DevicePixels(64));
-        let mut build_img = || Ok(Some((tile_size, Cow::Borrowed(&[][..]))));
-        atlas.get_or_insert_with(img.clone(), &mut build_img)?;
-
-        // Each 1024x1024 subpixel glyph entry reports 4 MiB in HeadlessAtlasBackend.
-        let big_glyph = size(DevicePixels(1024), DevicePixels(1024));
-        for glyph_id in 1..=7 {
-            let key = AtlasKey::Glyph(RenderGlyphParams {
-                font_id: FontId(1),
-                glyph_id: GlyphId(glyph_id),
-                font_size: px(14.),
-                subpixel_variant: Point::default(),
-                scale_factor: 2.0,
-                is_emoji: false,
-                subpixel_rendering: true,
-                dilation: 0,
-            });
-            atlas.get_or_insert_with(key, &mut || Ok(Some((big_glyph, Cow::Borrowed(&[][..])))))?;
-        }
-        assert!(atlas.take_glyphs_invalidated(), "crossing high-water cap invalidates glyphs");
-        assert!(
-            atlas.non_image_bytes() < MAX_NON_IMAGE_ATLAS_BYTES,
-            "non-image bytes must stay below cap after sweep: {}",
-            atlas.non_image_bytes()
-        );
-        assert!(atlas.contains(&img), "image tiles must be preserved when sweeping glyph/SVG atlas");
+        atlas.get_or_insert_with(img.clone(), &mut || Ok(Some((tile_size, Cow::Borrowed(&[][..])))))?;
+        let glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(1),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let big_glyph = size(DevicePixels(512), DevicePixels(512));
+        atlas.get_or_insert_with(glyph, &mut || Ok(Some((big_glyph, Cow::Borrowed(&[][..])))))?;
+        assert_eq!(atlas.non_image_bytes(), 512 * 512 * 4);
+        assert_eq!(atlas.total_bytes(), 512 * 512 * 4 + 64 * 64 * 4);
+        atlas.remove_where(&mut |k| matches!(k, AtlasKey::Glyph(_) | AtlasKey::Svg(_)));
+        assert_eq!(atlas.non_image_bytes(), 0);
+        assert_eq!(atlas.total_bytes(), 64 * 64 * 4);
+        assert!(atlas.contains(&img));
         Ok(())
     }
 }

@@ -167,6 +167,24 @@ impl WindowImageAtlasCache {
         self.prune_dead_live_images();
     }
 
+    /// Immediately removes every tile marked `drop_requested` (or whose `RenderImage` has no
+    /// remaining strong references) from both `resident_tiles` and `sprite_atlas` without
+    /// waiting for another frame — used during minimize trim so visible images release VRAM.
+    pub(super) fn flush_dropped(&mut self, sprite_atlas: &dyn PlatformAtlas) {
+        let live_images = &self.live_images;
+        self.resident_tiles.retain(|key, tile| {
+            let image_dropped = live_images
+                .get(&key.image_id())
+                .is_some_and(|weak| weak.strong_count() == 0);
+            if tile.drop_requested || image_dropped {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
+                return false;
+            }
+            true
+        });
+        self.prune_dead_live_images();
+    }
+
     pub(super) fn finish_frame(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
@@ -309,16 +327,20 @@ impl Window {
                     frame_index,
                 };
                 let mut uploaded = false;
+                let mut newly_lost = false;
                 let tile = self
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
                         let Some(bytes) = image.upload_bytes(frame_index) else {
-                            image.mark_lost();
+                            newly_lost = image.mark_lost();
                             return Ok(None);
                         };
                         uploaded = true;
                         Ok(Some((image.size(frame_index), bytes)))
                     })?;
+                if newly_lost {
+                    self.on_next_frame(|window, _| window.refresh());
+                }
                 if uploaded && frame_index + 1 >= image.frame_count() {
                     image.uploaded();
                 }

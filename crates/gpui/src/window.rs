@@ -3281,6 +3281,16 @@ impl Window {
         self.refresh();
     }
 
+    /// Immediately evicts all dropped or unreferenced image tiles from the sprite atlas without
+    /// waiting for another frame (used during minimize trim so visible images release VRAM),
+    /// and schedules a clean full refresh on the next draw.
+    pub fn flush_dropped_images(&mut self) {
+        self.image_atlas_cache
+            .flush_dropped(self.sprite_atlas.as_ref());
+        self.rendered_frame.painted_images.clear();
+        self.refresh();
+    }
+
     /// Clears all shaped line layouts cached for this window so retained paragraph strings and
     /// glyph runs are released when minimizing or idling.
     pub fn clear_line_layout_cache(&mut self) {
@@ -4266,7 +4276,7 @@ impl Window {
         let lab_active = self.lab.is_some();
         #[cfg(not(feature = "lab"))]
         let lab_active = false;
-        let full_refresh = self.refreshing || lab_active || cx.mode.skip_drawing();
+        let mut full_refresh = self.refreshing || lab_active || cx.mode.skip_drawing();
         #[cfg(feature = "lab")]
         if let Some(lab) = self.lab.as_mut() {
             lab.boxes.clear();
@@ -4287,7 +4297,18 @@ impl Window {
                 .as_mut()
                 .unwrap()
                 .clear_if_scale_factor_changed(self.scale_factor);
-            if self.scale_factor != self.last_atlas_scale_factor && self.refreshing {
+            let atlas_over_cap =
+                self.sprite_atlas.non_image_bytes() >= crate::platform::MAX_NON_IMAGE_ATLAS_BYTES;
+            if atlas_over_cap {
+                self.sprite_atlas.remove_where(&mut |key| {
+                    matches!(key, AtlasKey::Glyph(_) | AtlasKey::Svg(_))
+                });
+                self.sprite_atlas.take_glyphs_invalidated();
+                self.glyph_cache.clear();
+                self.last_atlas_scale_factor = self.scale_factor;
+                self.refreshing = true;
+                full_refresh = true;
+            } else if self.scale_factor != self.last_atlas_scale_factor && self.refreshing {
                 let scale_factor = self.scale_factor;
                 self.sprite_atlas.remove_where(&mut |key| match key {
                     AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
@@ -13931,6 +13952,50 @@ mod tests {
         assert!(saw_contains_focused.get());
         assert!(saw_context.get());
         assert!(saw_bindings.get());
+    }
+
+    #[gpui::test]
+    fn clear_line_layout_cache_and_flush_dropped_images_stay_safe_with_cached_views(
+        cx: &mut TestAppContext,
+    ) {
+        let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 32, 32).release_after_upload());
+        let (root, wcx) = cx.add_window_view({
+            let image = image.clone();
+            move |_, cx| {
+                let child = fn_view(cx, move |_, _| {
+                    div()
+                        .size(px(80.))
+                        .child("Cached paragraph text")
+                        .child(crate::img(image.clone()).size(px(32.)))
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    div().size(px(100.)).child(child.clone()).into_any_element()
+                }))
+            }
+        });
+        wcx.refresh().unwrap();
+        wcx.run_until_parked();
+        assert!(!image.has_pixels(), "single-frame image released CPU pixels after upload");
+        assert!(wcx.update(|window, _| window.atlas_bytes()) > 0);
+
+        // Clearing line layouts WITHOUT window.refresh() and re-drawing the cached child
+        // must never panic with an out-of-bounds slice in reuse_layouts.
+        wcx.update(|window, _| window.clear_line_layout_cache());
+        root.update(wcx, |_, cx| cx.notify());
+        wcx.run_until_parked();
+
+        // Dropping a visible image and flushing immediately evicts its atlas texture without
+        // waiting for another frame.
+        wcx.update(|window, _| {
+            window.drop_image(image.clone()).unwrap();
+            window.flush_dropped_images();
+            assert_eq!(
+                window.atlas_bytes(),
+                window.non_image_atlas_bytes(),
+                "flush_dropped_images must immediately evict visible dropped image textures"
+            );
+        });
     }
 
     #[gpui::test]
