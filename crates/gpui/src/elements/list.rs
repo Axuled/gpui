@@ -343,13 +343,32 @@ impl ListState {
         self.0.borrow().current_scroll_top_px()
     }
 
+    pub(crate) fn can_scroll_by(&self, delta_y: Pixels) -> bool {
+        if delta_y == px(0.) {
+            return false;
+        }
+        let state = self.0.borrow();
+        if state.reset {
+            return false;
+        }
+        let Some(bounds) = state.last_layout_bounds else {
+            return false;
+        };
+        let padding = state.last_padding.unwrap_or_default();
+        let scroll_max = (state.items.summary().height + padding.top + padding.bottom
+            - bounds.size.height)
+            .max(px(0.));
+        let cur = state.current_scroll_top_px();
+        let next = (cur - delta_y).clamp(px(0.), scroll_max);
+        next != cur
+    }
+
     pub(crate) fn step_scroll_by(
         &self,
         distance: Pixels,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let current_view = window.current_view();
         let mut state = self.0.borrow_mut();
         let Some(bounds) = state.last_layout_bounds else {
             return false;
@@ -360,7 +379,7 @@ impl ListState {
             &mut scroll_top,
             bounds.size.height,
             -distance,
-            current_view,
+            None,
             window,
             cx,
         );
@@ -977,20 +996,21 @@ impl StateInner {
         scroll_top: &mut ListOffset,
         height: Pixels,
         delta: Pixels,
-        current_view: EntityId,
+        notify_view: Option<EntityId>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> bool {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset || delta == px(0.) {
-            return;
+            return false;
         }
 
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
+        let old_scroll_top = self.scroll_top(scroll_top);
+        let new_scroll_top = (old_scroll_top - delta).clamp(px(0.), scroll_max);
         *scroll_top = self.list_offset_at_y(new_scroll_top);
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
@@ -1020,7 +1040,10 @@ impl StateInner {
             );
         }
 
-        cx.notify(current_view);
+        if let Some(current_view) = notify_view {
+            cx.notify(current_view);
+        }
+        new_scroll_top != old_scroll_top
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1786,23 +1809,40 @@ impl Element for List {
         }
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                let pixel_delta = event.delta.pixel_delta(px(20.));
+                if event.modifiers.shift {
+                    return;
+                }
+                let line_height = if event.delta.precise() {
+                    px(20.)
+                } else {
+                    crate::elements::smooth_scroll::wheel_line_height(cx, px(20.))
+                };
+                let pixel_delta = event.delta.pixel_delta(line_height);
+                if pixel_delta.x != px(0.) && pixel_delta.x.abs() > pixel_delta.y.abs() {
+                    return;
+                }
                 if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
-                    if pixel_delta.y != px(0.) {
-                        crate::elements::smooth_scroll::list_push(&list_state, -pixel_delta.y);
+                    if pixel_delta.y != px(0.)
+                        && (list_state.can_scroll_by(pixel_delta.y)
+                            || crate::elements::smooth_scroll::list_is_gliding(&list_state))
+                    {
+                        crate::elements::smooth_scroll::list_push(&list_state, -pixel_delta.y, cx);
+                        cx.stop_propagation();
                         cx.notify(current_view);
                     }
                     return;
                 }
                 crate::elements::smooth_scroll::list_cancel(&list_state);
-                list_state.0.borrow_mut().scroll(
+                if list_state.0.borrow_mut().scroll(
                     &mut scroll_top,
                     height,
                     pixel_delta.y,
-                    current_view,
+                    Some(current_view),
                     window,
                     cx,
-                )
+                ) {
+                    cx.stop_propagation();
+                }
             }
         });
 
@@ -4574,5 +4614,84 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    #[gpui::test]
+    fn nested_list_in_horizontal_board_isolates_vertical_and_passes_horizontal_and_shift(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{Modifiers, ScrollHandle, StatefulInteractiveElement as _};
+
+        struct BoardWithList {
+            outer: ScrollHandle,
+            list: ListState,
+        }
+
+        impl Render for BoardWithList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer-board")
+                    .w(px(200.))
+                    .h(px(100.))
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.outer)
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(150.))
+                            .h(px(100.))
+                            .child(
+                                list(self.list.clone(), |_, _, _| {
+                                    div().h(px(30.)).w_full().into_any()
+                                })
+                                .size_full(),
+                            ),
+                    )
+                    .child(div().flex_none().w(px(200.)).h(px(100.)))
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let list_state = ListState::new(10, crate::ListAlignment::Top, px(40.));
+        let (_, cx) = cx.add_window_view(|_, _| BoardWithList {
+            outer: outer.clone(),
+            list: list_state.clone(),
+        });
+        cx.refresh().unwrap();
+
+        // 1. Vertical wheel scrolls only inner List; outer horizontal board stays at 0.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert!(list_state.scroll_top_px() > px(0.), "inner List must scroll");
+        assert_eq!(outer.offset().x, px(0.), "consumed List vertical scroll must not bubble");
+
+        // 2. Predominantly horizontal diagonal swipe passes through List to outer horizontal board.
+        let list_y = list_state.scroll_top_px();
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(-30.), px(-4.))),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(list_state.scroll_top_px(), list_y, "horizontal diagonal swipe must not move List");
+        assert_eq!(outer.offset().x, px(-30.), "horizontal diagonal swipe must scroll outer board");
+
+        // 3. Shift+Wheel passes through List to outer horizontal board.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-25.))),
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(list_state.scroll_top_px(), list_y, "Shift+Wheel must not move List");
+        assert_eq!(outer.offset().x, px(-55.), "Shift+Wheel must scroll outer horizontal board");
     }
 }

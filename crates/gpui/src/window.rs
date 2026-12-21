@@ -1,4 +1,3 @@
-#[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
@@ -1495,7 +1494,6 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
-    #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
     #[cfg(feature = "lab")]
@@ -2689,7 +2687,6 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
-            #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
                 a11y_active_flag,
@@ -4229,6 +4226,8 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        #[cfg(not(feature = "profiler"))]
+        let draw_started = Instant::now();
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4360,16 +4359,13 @@ impl Window {
         self.text_system().finish_frame();
 
         if !cx.mode.skip_drawing() {
-            #[cfg(feature = "profiler")]
-            {
-                let viewport_size = self.viewport_size;
-                let scale_factor = self.scale_factor();
-                self.debug_frame_overlay.paint(
-                    &mut self.rendered_frame.scene,
-                    viewport_size,
-                    scale_factor,
-                );
-            }
+            let viewport_size = self.viewport_size;
+            let scale_factor = self.scale_factor();
+            self.debug_frame_overlay.paint(
+                &mut self.rendered_frame.scene,
+                viewport_size,
+                scale_factor,
+            );
             self.rendered_frame.scene.text_stroke_firmness = cx.text_stroke_firmness();
             self.rendered_frame.scene.finish();
         } else {
@@ -4431,15 +4427,17 @@ impl Window {
         }
         self.needs_present.set(true);
 
+        let refresh_interval = self.refresh_interval(cx);
         #[cfg(feature = "profiler")]
-        {
+        let draw_duration = {
+            self.window_profiler.set_refresh_interval(refresh_interval);
             self.window_profiler
-                .set_refresh_interval(self.refresh_interval(cx));
-            let draw_duration = self
-                .window_profiler
-                .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
-            self.debug_frame_overlay.record_frame(draw_duration);
-        }
+                .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations)
+        };
+        #[cfg(not(feature = "profiler"))]
+        let draw_duration = draw_started.elapsed();
+        self.debug_frame_overlay
+            .record_draw(draw_duration, refresh_interval);
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
@@ -4496,6 +4494,7 @@ impl Window {
         let outcome = self.platform_window.draw(&self.rendered_frame.scene);
         match outcome {
             crate::DrawOutcome::Presented => {
+                self.debug_frame_overlay.record_present(Instant::now());
                 #[cfg(feature = "profiler")]
                 self.window_profiler.record_present(
                     present_start,
@@ -4541,13 +4540,11 @@ impl Window {
     }
 
     /// Returns the current mode of the debug frame overlay.
-    #[cfg(feature = "profiler")]
     pub fn debug_frame_overlay_mode(&self) -> DebugFrameOverlayMode {
         self.debug_frame_overlay.mode()
     }
 
     /// Sets the mode of the debug frame overlay and schedules a redraw.
-    #[cfg(feature = "profiler")]
     pub fn set_debug_frame_overlay_mode(&mut self, mode: DebugFrameOverlayMode) {
         self.debug_frame_overlay.set_mode(mode);
         self.refresh();
@@ -4555,14 +4552,12 @@ impl Window {
 
     /// Advances the debug frame overlay through its hidden, frame-time-only,
     /// and detailed modes.
-    #[cfg(feature = "profiler")]
     pub fn cycle_debug_frame_overlay_mode(&mut self) {
         self.set_debug_frame_overlay_mode(self.debug_frame_overlay.mode().next());
     }
 
     /// Clears the debug frame overlay's frame-time statistics, except for the
     /// total frame count, and schedules a redraw.
-    #[cfg(feature = "profiler")]
     pub fn reset_debug_frame_overlay_stats(&mut self) {
         self.debug_frame_overlay.reset_stats();
         self.refresh();

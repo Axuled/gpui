@@ -58,8 +58,8 @@ use windows::{
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3,
-                IDXGIFactory6, IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1,
+                IDXGIDevice3, IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -209,6 +209,11 @@ impl DirectXRendererDevices {
         } else {
             Some(device.cast().context("Creating DXGI device")?)
         };
+        if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
+            // Cap DXGI frame queuing to 1 frame so DwmFlush-paced presents cannot build
+            // a multi-frame backlog or stutter at 120/165/240 Hz.
+            let _ = unsafe { dxgi1.SetMaximumFrameLatency(1) };
+        }
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
 

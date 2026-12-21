@@ -75,9 +75,7 @@ mod util;
 mod view;
 mod window;
 
-#[cfg(feature = "profiler")]
 mod debug_overlay;
-#[cfg(feature = "profiler")]
 pub use debug_overlay::DebugFrameOverlayMode;
 
 #[cfg(gpui_hot_reload)]

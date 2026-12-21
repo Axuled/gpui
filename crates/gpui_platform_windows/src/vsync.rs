@@ -6,10 +6,19 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::FrameRequestSource;
 use gpui_util::ResultExt;
-use windows::Win32::{
-    Foundation::HWND,
-    Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
-    System::Performance::QueryPerformanceFrequency,
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND},
+        Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
+        System::{
+            Performance::QueryPerformanceFrequency,
+            Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+                SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+            },
+        },
+    },
+    core::PCWSTR,
 };
 
 static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
@@ -23,9 +32,53 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+const MAX_DWM_EARLY_WAKE_ATTEMPTS: usize = 2;
+
+/// Reusable high-resolution Windows waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// so fallback waits honor 120/165/240 Hz intervals instead of rounding up to ~15.6 ms.
+struct HighResTimer(Option<HANDLE>);
+
+impl HighResTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Self(handle)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if let Some(handle) = self.0 {
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            if unsafe { SetWaitableTimer(handle, &due_time, 0, None, None, false) }.is_ok() {
+                let _ = unsafe { WaitForSingleObject(handle, INFINITE) };
+                return;
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
 
 pub(crate) struct VSyncProvider {
     interval: Duration,
+    timer: HighResTimer,
     f: Box<dyn Fn() -> bool>,
 }
 
@@ -36,23 +89,35 @@ impl VSyncProvider {
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
-        Self { interval, f }
+        Self {
+            interval,
+            timer: HighResTimer::new(),
+            f,
+        }
     }
 
     pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
-        let vsync_start = Instant::now();
-        let wait_succeeded = (self.f)();
-        let elapsed = vsync_start.elapsed();
-        // DwmFlush and DCompositionWaitForCompositorClock returns very early
-        // instead of waiting until vblank when the monitor goes to sleep or is
-        // unplugged (nothing to present due to desktop occlusion). We use 1ms as
-        // a threshold for the duration of the wait functions and fallback to
-        // Sleep() if it returns before that. This could happen during normal
-        // operation for the first call after the vsync thread becomes non-idle,
-        // but it shouldn't happen often.
+        // When waking from idle right before a vblank (< 1 ms away), the first DwmFlush()
+        // returns early even though DWM is healthy. Retry once so active wakes stay locked
+        // to the compositor clock instead of dropping frames into a fallback sleep. Only
+        // fall back to the high-resolution waitable timer when DwmFlush fails or returns
+        // early twice in a row (monitor asleep or desktop occluded).
+        let mut wait_succeeded = false;
+        let mut elapsed = Duration::ZERO;
+        for attempt in 0..MAX_DWM_EARLY_WAKE_ATTEMPTS {
+            let vsync_start = Instant::now();
+            wait_succeeded = (self.f)();
+            elapsed = vsync_start.elapsed();
+            if !wait_succeeded || elapsed >= VSYNC_INTERVAL_THRESHOLD {
+                break;
+            }
+            if attempt == 0 {
+                log::trace!("VSyncProvider::wait_for_vsync() early wake, retrying compositor wait");
+            }
+        }
         if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
             log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
-            std::thread::sleep(self.interval);
+            self.timer.sleep(self.interval);
             FrameRequestSource::LocalSchedule
         } else {
             FrameRequestSource::NativeCallback
@@ -96,6 +161,10 @@ fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     fn timing(period: u64, numerator: u32, denominator: u32) -> DWM_TIMING_INFO {
         let mut timing = DWM_TIMING_INFO {
@@ -141,6 +210,7 @@ mod tests {
     fn successful_compositor_wait_reports_native_callback() {
         let provider = VSyncProvider {
             interval: Duration::ZERO,
+            timer: HighResTimer::new(),
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 true
@@ -157,6 +227,7 @@ mod tests {
     fn failed_compositor_wait_reports_local_schedule_even_after_threshold() {
         let provider = VSyncProvider {
             interval: Duration::ZERO,
+            timer: HighResTimer::new(),
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 false
@@ -164,5 +235,64 @@ mod tests {
         };
 
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+    }
+
+    #[test]
+    fn early_active_wake_retries_once_and_reports_native_callback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let provider = VSyncProvider {
+            interval: Duration::ZERO,
+            timer: HighResTimer::new(),
+            f: Box::new(move || {
+                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Simulate waking < 1ms before the next vblank.
+                    true
+                } else {
+                    std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
+                    true
+                }
+            }),
+        };
+
+        assert_eq!(
+            provider.wait_for_vsync(),
+            FrameRequestSource::NativeCallback
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn repeated_early_returns_fall_back_to_local_schedule() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let provider = VSyncProvider {
+            interval: Duration::ZERO,
+            timer: HighResTimer::new(),
+            f: Box::new(move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+        };
+
+        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn high_res_timer_sleeps_near_165hz_without_15ms_rounding() {
+        let timer = HighResTimer::new();
+        assert!(timer.0.is_some(), "high-resolution waitable timer should open on Windows 10+");
+        let target = Duration::from_micros(6_061);
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            timer.sleep(target);
+            best = best.min(start.elapsed());
+        }
+        assert!(
+            best < Duration::from_millis(12),
+            "expected sub-12ms 165Hz fallback sleep, got {best:?}"
+        );
     }
 }

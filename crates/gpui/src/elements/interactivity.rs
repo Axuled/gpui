@@ -2289,7 +2289,7 @@ impl Interactivity {
                             }
 
                             let scroll_offset =
-                                self.clamp_scroll_position(bounds, content_size, &style, window);
+                                self.clamp_scroll_position(bounds, content_size, &style, window, cx);
                             let pushed_group =
                                 if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
                                     let contains_mouse = hitbox
@@ -2394,6 +2394,7 @@ impl Interactivity {
         content_size: Size<Pixels>,
         style: &Style,
         window: &mut Window,
+        cx: &App,
     ) -> Point<Pixels> {
         fn scroll_extent(content: Pixels, padding: Pixels, viewport: Pixels) -> PrecisePixels {
             let extent = PrecisePixels::from(content) + PrecisePixels::from(padding)
@@ -2435,15 +2436,30 @@ impl Interactivity {
                 }),
             );
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
-            // were removed or the bounds became larger).
-            let mut scroll_offset = scroll_offset.borrow_mut();
-
-            scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
+            // were removed or the bounds became larger), reconciling active smooth glides
+            // instead of cancelling them on clamp/relayout, then step active glides before
+            // painting children so prepaint and paint stay on the exact same scroll offset.
+            let (before_clamp, after_clamp) = {
+                let mut offset = scroll_offset.borrow_mut();
+                let before = *offset;
+                offset.x = offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
+                if scroll_to_bottom {
+                    offset.y = -scroll_max.y;
+                } else {
+                    offset.y = offset.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
+                }
+                (before, *offset)
+            };
             if scroll_to_bottom {
-                scroll_offset.y = -scroll_max.y;
-            } else {
-                scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
+                crate::elements::smooth_scroll::cancel(scroll_offset);
+            } else if after_clamp != before_clamp {
+                crate::elements::smooth_scroll::reconcile_clamp(
+                    scroll_offset,
+                    before_clamp,
+                    after_clamp,
+                );
             }
+            crate::elements::smooth_scroll::step(scroll_offset, scroll_max, window, cx);
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
@@ -2451,7 +2467,7 @@ impl Interactivity {
             }
             self.scroll_max = scroll_max;
 
-            scroll_offset.map(Pixels::from)
+            scroll_offset.borrow().map(Pixels::from)
         } else {
             Point::default()
         }
@@ -3312,7 +3328,6 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
-            crate::elements::smooth_scroll::step(&scroll_offset, scroll_max, window);
             if overflow.y == Overflow::Scroll {
                 let offset = scroll_offset.clone();
                 let hb = hitbox.clone();
@@ -3348,7 +3363,12 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let effective_line_height = if event.delta.precise() {
+                        line_height
+                    } else {
+                        crate::elements::smooth_scroll::wheel_line_height(cx, line_height)
+                    };
+                    let mut delta = event.delta.pixel_delta(effective_line_height);
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3359,10 +3379,15 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
+                    let shift_to_x = event.modifiers.shift
+                        && delta.x.is_zero()
+                        && !delta.y.is_zero()
+                        && overflow.x == Overflow::Scroll;
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
+                            if shift_to_x
+                                || (!restrict_scroll_to_axis && overflow.y != Overflow::Scroll) =>
                         {
                             delta.y
                         }
@@ -3371,8 +3396,10 @@ impl Interactivity {
                         | Overflow::Hidden
                         | Overflow::Scroll => Pixels::ZERO,
                     };
+                    let shift_passes_vertical =
+                        shift_to_x || (restrict_scroll_to_axis && event.modifiers.shift && overflow.x != Overflow::Scroll);
                     let mut delta_y = match overflow.y {
-                        Overflow::Scroll if !delta.y.is_zero() => delta.y,
+                        Overflow::Scroll if !delta.y.is_zero() && !shift_passes_vertical => delta.y,
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
                         {
@@ -3391,27 +3418,19 @@ impl Interactivity {
                         }
                     }
                     if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
-                        let target_x = (old_scroll_offset.x + PrecisePixels::from(delta_x))
-                            .clamp(-scroll_max.x, PrecisePixels::ZERO);
-                        let target_y = (old_scroll_offset.y + PrecisePixels::from(delta_y))
-                            .clamp(-scroll_max.y, PrecisePixels::ZERO);
-                        let effective_x = target_x - old_scroll_offset.x;
-                        let effective_y = target_y - old_scroll_offset.y;
-                        let gliding =
-                            crate::elements::smooth_scroll::is_gliding(&scroll_offset_for_smooth);
-                        if (delta_x.is_zero() && delta_y.is_zero())
-                            || (effective_x == PrecisePixels::ZERO
-                                && effective_y == PrecisePixels::ZERO
-                                && !gliding)
-                        {
+                        if delta_x.is_zero() && delta_y.is_zero() {
                             return;
                         }
                         drop(scroll_offset);
-                        crate::elements::smooth_scroll::push(
+                        if crate::elements::smooth_scroll::push(
                             &scroll_offset_for_smooth,
+                            scroll_max,
                             point(delta_x, delta_y),
-                        );
-                        cx.notify(current_view);
+                            Some(cx),
+                        ) {
+                            cx.stop_propagation();
+                            cx.notify(current_view);
+                        }
                         return;
                     }
                     crate::elements::smooth_scroll::cancel(&scroll_offset_for_smooth);
@@ -3425,6 +3444,7 @@ impl Interactivity {
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
+                        cx.stop_propagation();
                         cx.notify(current_view);
                     }
                 }
@@ -4165,8 +4185,8 @@ impl ScrollHandle {
             return false;
         }
         if !event.delta.precise() {
-            crate::elements::smooth_scroll::push(&offset, point(px(0.), delta.y));
-            return true;
+            let max = self.0.borrow().max_offset;
+            return crate::elements::smooth_scroll::push(&offset, max, point(px(0.), delta.y), None);
         }
         crate::elements::smooth_scroll::cancel(&offset);
         let max = self.0.borrow().max_offset.y;
@@ -4245,6 +4265,7 @@ impl ScrollHandle {
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
+                let before = *scroll_offset;
                 let viewport = state.bounds.map(PrecisePixels::from);
 
                 match active_item.strategy {
@@ -4275,6 +4296,11 @@ impl ScrollHandle {
                         scroll_offset.x = viewport.right() - bounds.right();
                     }
                 }
+                let changed = *scroll_offset != before;
+                drop(scroll_offset);
+                if changed {
+                    crate::elements::smooth_scroll::cancel(&state.offset);
+                }
                 None
             }
             None => Some(active_item),
@@ -4285,6 +4311,7 @@ impl ScrollHandle {
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        crate::elements::smooth_scroll::cancel(&state.offset);
         state.scroll_to_bottom = true;
     }
 
@@ -4293,6 +4320,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
+        crate::elements::smooth_scroll::cancel(&state.offset);
         *state.offset.borrow_mut() = position.map(PrecisePixels::from);
     }
 
@@ -6602,7 +6630,15 @@ mod tests {
         }
 
         let (_, cx) = cx.add_window_view(|_, _| Nested);
-        for (delta, outer, inner) in [(-20., -20., -20.), (-10., -30., -20.), (10., -20., -10.)] {
+        // Inner consumes its own scroll range and stops propagation; once at a boundary,
+        // further scrolling bubbles cleanly to the outer container.
+        for (delta, outer, inner) in [
+            (-20., 0., -20.),
+            (-10., -10., -20.),
+            (10., -10., -10.),
+            (10., -10., 0.),
+            (10., 0., 0.),
+        ] {
             let content = scroll_content(
                 cx,
                 ScrollDelta::Pixels(point(px(0.), px(delta))),
@@ -6817,5 +6853,171 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct NestedKanbanScroll {
+        outer: ScrollHandle,
+        tall_lane: ScrollHandle,
+        short_lane: ScrollHandle,
+        tall_height: Rc<Cell<f32>>,
+    }
+
+    impl Render for NestedKanbanScroll {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let tall_h = self.tall_height.get();
+            div()
+                .id("kanban-outer")
+                .w(px(300.))
+                .h(px(200.))
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.outer)
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .id("tall-lane")
+                        .flex_none()
+                        .w(px(200.))
+                        .h(px(200.))
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&self.tall_lane)
+                        .child(div().w(px(200.)).h(px(tall_h))),
+                )
+                .child(
+                    div()
+                        .id("short-lane")
+                        .flex_none()
+                        .w(px(200.))
+                        .h(px(200.))
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&self.short_lane)
+                        .child(div().w(px(200.)).h(px(80.))),
+                )
+                .child(div().flex_none().w(px(200.)).h(px(200.)))
+        }
+    }
+
+    #[gpui::test]
+    fn nested_kanban_scroll_isolation_shift_wheel_and_glide_preservation(cx: &mut TestAppContext) {
+        let outer = ScrollHandle::new();
+        let tall_lane = ScrollHandle::new();
+        let short_lane = ScrollHandle::new();
+        let tall_height = Rc::new(Cell::new(800.0f32));
+
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            cx.set_global(crate::WheelGlide {
+                rest: Some(std::time::Duration::from_millis(120)),
+                again: Some(std::time::Duration::from_millis(80)),
+                line: px(20.),
+            });
+            NestedKanbanScroll {
+                outer: outer.clone(),
+                tall_lane: tall_lane.clone(),
+                short_lane: short_lane.clone(),
+                tall_height: tall_height.clone(),
+            }
+        });
+        cx.refresh().unwrap();
+
+        // 1. Bare vertical wheel over overflowing lane scrolls ONLY inner column (outer.x stays 0).
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert!(tall_lane.offset().y < px(0.), "inner vertical lane must scroll");
+        assert_eq!(outer.offset().x, px(0.), "consumed vertical wheel must not bubble to horizontal board");
+
+        // 2. Bare vertical wheel over short non-overflowing lane must NOT jerk horizontal board sideways.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(250.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(short_lane.offset().y, px(0.));
+        assert_eq!(outer.offset().x, px(0.), "bare vertical wheel must not hijack horizontal-only board");
+
+        // 3. Shift+Wheel (both Linux-style delta.y + shift and Windows/macOS-style delta.x + shift)
+        //    and native delta.x scroll the outer horizontal container while inner stays untouched.
+        let tall_before_shift = tall_lane.offset().y;
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(outer.offset().x, px(-40.), "Shift+Wheel with delta.y must scroll horizontal outer");
+        assert_eq!(tall_lane.offset().y, tall_before_shift, "Shift+Wheel must not move inner vertical lane");
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(-25.), px(0.))),
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(outer.offset().x, px(-65.), "Shift+Wheel with delta.x (Windows/macOS) must scroll horizontal outer");
+        assert_eq!(tall_lane.offset().y, tall_before_shift);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(-30.), px(0.))),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(outer.offset().x, px(-95.), "native horizontal delta.x must scroll horizontal outer");
+
+        // 4. Rapid multi-notch glides settle at full accumulated distance (4 * 20px = 80px).
+        tall_lane.set_offset(point(px(0.), px(0.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            });
+        }
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let settled = f32::from(tall_lane.offset().y);
+        assert!(
+            settled <= -78.0,
+            "rapid 4-notch glide (4x20=80px) must not drop distance; got {settled}"
+        );
+
+        // 5. Mid-glide clamp/relayout reconciles instead of cancelling: scroll to bottom (-600),
+        //    flick 2 notches UP (+40 target -> -560), then shrink content height 800 -> 790
+        //    (clamping -600 -> -590 during prepaint) and verify the upward glide still reaches -560.
+        tall_lane.set_offset(point(px(0.), px(-600.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Lines(point(0., 1.)),
+                ..Default::default()
+            });
+        }
+        tall_height.set(790.0);
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let reconciled = f32::from(tall_lane.offset().y);
+        assert!(
+            (reconciled - (-560.0)).abs() <= 2.0,
+            "mid-glide clamp must reconcile upward glide to target -560 (not cancel at -590); got {reconciled}"
+        );
     }
 }
