@@ -353,7 +353,16 @@ impl ListState {
         let summary = state.items.summary();
         let scroll_max = (summary.height + padding.top + padding.bottom - bounds.size.height)
             .max(px(0.));
-        Some((scroll_max, !summary.has_unknown_height))
+        let exact_max = if !summary.has_unknown_height {
+            true
+        } else {
+            let mut cursor = state.items.cursor::<ListItemSummary>(());
+            cursor.seek(&Count(state.logical_scroll_top().item_ix), Bias::Right);
+            !cursor
+                .summary::<Count, ListItemSummary>(&Count(summary.count), Bias::Right)
+                .has_unknown_height
+        };
+        Some((scroll_max, exact_max))
     }
 
     pub(crate) fn step_scroll_by(
@@ -4720,6 +4729,59 @@ mod test {
         assert!(
             (final_y - 30.0).abs() <= 2.0,
             "clamped List bottom + immediate 1-notch reversal must settle near 30px (not bank overshoot); got {final_y}"
+        );
+
+        // 5. ListAlignment::Bottom variable-height list at bottom (unmeasured items above)
+        //    must still clamp at bottom so downward wheel chains cleanly and does not bank overshoot.
+        struct OuterVertWithBottomList {
+            outer: ScrollHandle,
+            list: ListState,
+        }
+        impl Render for OuterVertWithBottomList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer-v")
+                    .w(px(200.))
+                    .h(px(120.))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div().h(px(120.)).w_full().child(
+                            list(self.list.clone(), |_, _, _| {
+                                div().h(px(30.)).w_full().into_any()
+                            })
+                            .size_full(),
+                        ),
+                    )
+                    .child(div().h(px(200.)).w_full())
+            }
+        }
+        let outer_v = ScrollHandle::new();
+        let bottom_list = ListState::new(30, crate::ListAlignment::Bottom, px(30.));
+        cx.update(|window, cx| {
+            window.replace_root(cx, |_, _| OuterVertWithBottomList {
+                outer: outer_v.clone(),
+                list: bottom_list.clone(),
+            });
+        });
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        assert!(
+            bottom_list.0.borrow().items.summary().has_unknown_height,
+            "precondition: older items above a Bottom-aligned list remain unmeasured"
+        );
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        assert!(
+            outer_v.offset().y < px(0.),
+            "downward wheel at bottom of ListAlignment::Bottom must chain to outer vertical scroll; got {:?}",
+            outer_v.offset().y
         );
     }
 }
