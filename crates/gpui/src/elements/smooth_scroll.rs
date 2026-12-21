@@ -452,7 +452,7 @@ pub(crate) fn list_push(state: &ListState, distance: Pixels, cx: &App) -> bool {
         let mut g = g.borrow_mut();
         let old_rem = g.get(&k).map_or(0.0, |gl| gl.axis.remaining());
         let raw_target = now_y_f + old_rem + f64::from(f32::from(distance));
-        let target_y = if exact_max || now_y_f >= max_y_f - DONE_EPS_PX {
+        let target_y = if exact_max {
             raw_target.clamp(0.0, max_y_f)
         } else {
             raw_target.max(0.0)

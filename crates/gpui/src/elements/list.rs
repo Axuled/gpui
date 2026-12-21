@@ -4783,5 +4783,43 @@ mod test {
             "downward wheel at bottom of ListAlignment::Bottom must chain to outer vertical scroll; got {:?}",
             outer_v.offset().y
         );
+
+        // 6. ListAlignment::Top with unmeasured rows beyond overdraw (overdraw = 30px -> initial
+        //    scroll_max = 30px, exact_max = false) must glide the full 2-notch distance (100px)
+        //    as overdraw measures more rows, and must NOT clamp to 30px or chain prematurely.
+        let outer_top = ScrollHandle::new();
+        let variable_top_list = ListState::new(30, crate::ListAlignment::Top, px(30.));
+        cx.update(|window, cx| {
+            window.replace_root(cx, |_, _| OuterVertWithBottomList {
+                outer: outer_top.clone(),
+                list: variable_top_list.clone(),
+            });
+        });
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        assert_eq!(variable_top_list.scroll_top_px(), px(0.));
+        assert_eq!(variable_top_list.scroll_max_px(), Some((px(30.), false)));
+        for _ in 0..2 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            });
+        }
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+        }
+        assert!(
+            variable_top_list.scroll_top_px() >= px(95.),
+            "Top-aligned list with unmeasured rows below must glide past initial 30px overdraw to ~100px; got {:?}",
+            variable_top_list.scroll_top_px()
+        );
+        assert_eq!(
+            outer_top.offset().y,
+            px(0.),
+            "Top-aligned list with unmeasured rows below must not chain prematurely to outer scroll"
+        );
     }
 }
