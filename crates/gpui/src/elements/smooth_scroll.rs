@@ -361,6 +361,12 @@ pub(crate) fn reconcile_clamp(
         let Some(glide) = g.get_mut(&k) else {
             return;
         };
+        if (before.x.0 - glide.expected.x.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
+            || (before.y.0 - glide.expected.y.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
+        {
+            g.remove(&k);
+            return;
+        }
         glide.x.reconcile_shift(after.x.0 - before.x.0);
         glide.y.reconcile_shift(after.y.0 - before.y.0);
         glide.expected = after;
@@ -400,6 +406,14 @@ pub(crate) fn step(
             g.remove(&k);
             return false;
         }
+        if cx.reduce_motion() {
+            now.x = (now.x + PrecisePixels(glide.x.remaining()))
+                .clamp(-scroll_max.x, PrecisePixels::ZERO);
+            now.y = (now.y + PrecisePixels(glide.y.remaining()))
+                .clamp(-scroll_max.y, PrecisePixels::ZERO);
+            g.remove(&k);
+            return false;
+        }
         let dt = next_step_dt(&mut glide.last, &mut glide.started, refresh);
         let step_x = PrecisePixels(glide.x.advance(dt));
         let step_y = PrecisePixels(glide.y.advance(dt));
@@ -425,18 +439,32 @@ pub(crate) fn step(
     }
 }
 
-pub(crate) fn list_push(state: &ListState, distance: Pixels, cx: &App) {
+pub(crate) fn list_push(state: &ListState, distance: Pixels, cx: &App) -> bool {
+    let Some((scroll_max, exact_max)) = state.scroll_max_px() else {
+        return false;
+    };
     let k = list_key(state);
-    bump_list_gen(k);
     let now_y = state.scroll_top_px();
+    let now_y_f = f64::from(f32::from(now_y));
+    let max_y_f = f64::from(f32::from(scroll_max));
     let (rest_secs, again_secs) = glide_durations(Some(cx));
-    LIST_GLIDES.with(|g| {
+    let changed = LIST_GLIDES.with(|g| {
         let mut g = g.borrow_mut();
         let old_rem = g.get(&k).map_or(0.0, |gl| gl.axis.remaining());
-        let new_rem = old_rem + f64::from(f32::from(distance));
+        let raw_target = now_y_f + old_rem + f64::from(f32::from(distance));
+        let target_y = if exact_max {
+            raw_target.clamp(0.0, max_y_f)
+        } else {
+            raw_target.max(0.0)
+        };
+        let new_rem = target_y - now_y_f;
+        let changed = (new_rem - old_rem).abs() >= DONE_EPS_PX;
         if new_rem.abs() < DONE_EPS_PX {
             g.remove(&k);
-            return;
+            return changed;
+        }
+        if !changed {
+            return false;
         }
         let was_idle = old_rem.abs() < DONE_EPS_PX;
         let glide = g.entry(k).or_insert(ListGlide {
@@ -451,15 +479,12 @@ pub(crate) fn list_push(state: &ListState, distance: Pixels, cx: &App) {
         }
         glide.axis.retarget(new_rem, rest_secs, again_secs);
         glide.expected_y = now_y;
+        true
     });
-}
-
-pub(crate) fn list_is_gliding(state: &ListState) -> bool {
-    LIST_GLIDES.with(|g| {
-        g.borrow()
-            .get(&list_key(state))
-            .is_some_and(|gl| gl.axis.is_active())
-    })
+    if changed {
+        bump_list_gen(k);
+    }
+    changed
 }
 
 pub(crate) fn list_cancel(state: &ListState) {
@@ -548,8 +573,10 @@ pub(crate) fn list_step(state: &ListState, window: &mut Window, cx: &mut App) {
     if current_list_gen(k) != gen_before {
         return;
     }
-    glide.expected_y = state.scroll_top_px();
-    if moved && glide.axis.is_active() {
+    let after_y = state.scroll_top_px();
+    let clamped = (after_y - now_y - step).abs() > px(EXTERNAL_CHANGE_TOLERANCE_PX as f32);
+    glide.expected_y = after_y;
+    if moved && !clamped && glide.axis.is_active() {
         LIST_GLIDES.with(|g| g.borrow_mut().insert(k, glide));
         window.request_animation_frame();
     }

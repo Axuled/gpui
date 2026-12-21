@@ -343,24 +343,17 @@ impl ListState {
         self.0.borrow().current_scroll_top_px()
     }
 
-    pub(crate) fn can_scroll_by(&self, delta_y: Pixels) -> bool {
-        if delta_y == px(0.) {
-            return false;
-        }
+    pub(crate) fn scroll_max_px(&self) -> Option<(Pixels, bool)> {
         let state = self.0.borrow();
         if state.reset {
-            return false;
+            return None;
         }
-        let Some(bounds) = state.last_layout_bounds else {
-            return false;
-        };
+        let bounds = state.last_layout_bounds?;
         let padding = state.last_padding.unwrap_or_default();
-        let scroll_max = (state.items.summary().height + padding.top + padding.bottom
-            - bounds.size.height)
+        let summary = state.items.summary();
+        let scroll_max = (summary.height + padding.top + padding.bottom - bounds.size.height)
             .max(px(0.));
-        let cur = state.current_scroll_top_px();
-        let next = (cur - delta_y).clamp(px(0.), scroll_max);
-        next != cur
+        Some((scroll_max, !summary.has_unknown_height))
     }
 
     pub(crate) fn step_scroll_by(
@@ -1823,10 +1816,8 @@ impl Element for List {
                 }
                 if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
                     if pixel_delta.y != px(0.)
-                        && (list_state.can_scroll_by(pixel_delta.y)
-                            || crate::elements::smooth_scroll::list_is_gliding(&list_state))
+                        && crate::elements::smooth_scroll::list_push(&list_state, -pixel_delta.y, cx)
                     {
-                        crate::elements::smooth_scroll::list_push(&list_state, -pixel_delta.y, cx);
                         cx.stop_propagation();
                         cx.notify(current_view);
                     }
@@ -4693,5 +4684,42 @@ mod test {
         cx.refresh().unwrap();
         assert_eq!(list_state.scroll_top_px(), list_y, "Shift+Wheel must not move List");
         assert_eq!(outer.offset().x, px(-55.), "Shift+Wheel must scroll outer horizontal board");
+
+        // 4. Smooth-glide List clamps target at bottom (no overshoot banking) so immediate
+        //    reversal moves upward on the first notch instead of eating banked overshoot.
+        cx.update(|_, cx| {
+            cx.set_global(crate::WheelGlide {
+                rest: Some(std::time::Duration::from_millis(120)),
+                again: Some(std::time::Duration::from_millis(80)),
+                line: px(50.),
+            });
+        });
+        list_state.reset_with_uniform_height(6, px(30.));
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        // Total height 180px, viewport 100px -> scroll_max = 80px. Flick 5 notches down (250px)
+        // then 1 notch up (-50px): target must clamp to 80px then reverse to 30px (not stay at 80px).
+        for _ in 0..5 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            });
+        }
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        });
+        for _ in 0..45 {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+        }
+        let final_y = f32::from(list_state.scroll_top_px());
+        assert!(
+            (final_y - 30.0).abs() <= 2.0,
+            "clamped List bottom + immediate 1-notch reversal must settle near 30px (not bank overshoot); got {final_y}"
+        );
     }
 }

@@ -8,7 +8,7 @@ use gpui::FrameRequestSource;
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND},
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
         System::{
             Performance::QueryPerformanceFrequency,
@@ -59,8 +59,9 @@ impl HighResTimer {
         if let Some(handle) = self.0 {
             let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
             let due_time = -ticks_100ns;
-            if unsafe { SetWaitableTimer(handle, &due_time, 0, None, None, false) }.is_ok() {
-                let _ = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if unsafe { SetWaitableTimer(handle, &due_time, 0, None, None, false) }.is_ok()
+                && unsafe { WaitForSingleObject(handle, INFINITE) } == WAIT_OBJECT_0
+            {
                 return;
             }
         }

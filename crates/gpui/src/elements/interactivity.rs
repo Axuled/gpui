@@ -3417,10 +3417,10 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    if delta_x.is_zero() && delta_y.is_zero() {
+                        return;
+                    }
                     if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
-                        if delta_x.is_zero() && delta_y.is_zero() {
-                            return;
-                        }
                         drop(scroll_offset);
                         if crate::elements::smooth_scroll::push(
                             &scroll_offset_for_smooth,
@@ -6944,6 +6944,8 @@ mod tests {
 
         // 3. Shift+Wheel (both Linux-style delta.y + shift and Windows/macOS-style delta.x + shift)
         //    and native delta.x scroll the outer horizontal container while inner stays untouched.
+        tall_lane.set_offset(point(px(0.), px(-20.)));
+        cx.refresh().unwrap();
         let tall_before_shift = tall_lane.offset().y;
         cx.simulate_event(ScrollEvent {
             position: point(px(50.), px(50.)),
@@ -7018,6 +7020,56 @@ mod tests {
         assert!(
             (reconciled - (-560.0)).abs() <= 2.0,
             "mid-glide clamp must reconcile upward glide to target -560 (not cancel at -590); got {reconciled}"
+        );
+
+        // 6. Precise horizontal swipe over vertical lane must NOT cancel an active vertical glide.
+        tall_height.set(800.0);
+        tall_lane.set_offset(point(px(0.), px(0.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            });
+        }
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(-20.), px(0.))),
+            ..Default::default()
+        });
+        for _ in 0..45 {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let after_horiz = f32::from(tall_lane.offset().y);
+        assert!(
+            (after_horiz - (-60.0)).abs() <= 2.0,
+            "zero-delta precise horizontal swipe must not cancel active vertical glide (-60); got {after_horiz}"
+        );
+
+        // 7. Enabling reduce_motion snaps ScrollHandle::wheel glides immediately in 1 frame.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        tall_lane.set_offset(point(px(0.), px(0.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let moved = tall_lane.wheel(
+            &ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Lines(point(0., -2.)),
+                ..Default::default()
+            },
+            px(20.),
+        );
+        assert!(moved);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(
+            tall_lane.offset().y,
+            px(-40.),
+            "reduce_motion must snap ScrollHandle::wheel glide immediately on next frame"
         );
     }
 }

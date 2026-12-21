@@ -6,10 +6,8 @@ use crate::{
     BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, Pixels, Quad, ScaledPixels, Scene,
     Size, point, rgba, size, transparent_black,
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use gpui_scheduler::Instant;
+use std::{collections::VecDeque, time::Duration};
 
 #[allow(missing_docs)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
