@@ -18,6 +18,7 @@
 2. **HDR windows and shared GPU surfaces:** `WindowOptions::color_mode` and `Window::register_gpu_surface`. Cross-platform design, per policy rule 1:
    - `crates/gpui` owns the whole API (`gpu_surface.rs`, `window/gpu_surface.rs`) without OS types. Every new `PlatformWindow` method has a default, so other platforms stay SDR and refuse to register surfaces.
    - **Windows / D3D11:** implemented. scRGB swap chain (`hdr.rs`), NT-handle textures and `ID3D11Fence` (`external_surface.rs`), monitor queries (`gpui_platform_windows/src/hdr.rs`).
+     HDR frames blend their UI in an 8-bit sRGB layer, so it looks the same as in SDR, and convert it to scRGB last (`hdr_ui_layer.rs`). Surfaces are drawn straight into the scRGB frame, and only the UI beneath one moves there first.
    - **macOS / iOS / Metal:** `CVPixelBuffer` surfaces work as before, without corner radii. The same API maps to an extended linear sRGB `CAMetalLayer`, `IOSurface` textures and `MTLSharedEvent`.
    - **Linux / wgpu:** maps to dma-buf import with timeline semaphores, and Wayland `color-management-v1`.
    - **WebGL2:** has no way to share textures between contexts, so surfaces stay unsupported there.

@@ -310,7 +310,8 @@ impl WindowsWindowState {
         })
     }
 
-    /// Subpixel coverage only blends correctly with sRGB-encoded colors.
+    /// Subpixel text has no single alpha, so it can't be blended into the transparent parts of an
+    /// HDR frame's UI layer, such as those above a surface.
     fn supports_subpixel_text(&self) -> bool {
         self.renderer.borrow().color_mode() == WindowColorMode::Sdr
     }

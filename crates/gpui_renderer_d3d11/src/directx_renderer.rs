@@ -73,6 +73,7 @@ use crate::directx_devices::{DirectXDevices, adapter_luid, try_to_recover_from_d
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 use crate::external_surface::{ExternalSurfaces, SurfaceInstance};
 use crate::hdr::{clear_color, create_swap_chain_with_fallback, render_target_format};
+use crate::hdr_ui_layer::{CompositeMode, HdrUiLayer, HdrUiPipeline};
 
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
@@ -153,6 +154,8 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: Option<ID3D11Texture2D>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    /// Where HDR frames blend their UI. Always `None` in SDR.
+    ui_layer: Option<HdrUiLayer>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -173,6 +176,17 @@ struct DirectXRenderPipelines {
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
     surfaces: PipelineState<SurfaceInstance>,
+    /// `None` in SDR.
+    hdr_ui: Option<HdrUiPipeline>,
+}
+
+/// What drawing a scene's batches in order keeps track of.
+struct SceneProgress {
+    /// Set while a graphics debugger is capturing.
+    annotation: Option<ID3DUserDefinedAnnotation>,
+    depth_scale: f32,
+    quad_cursor: u32,
+    path_tile_cursor: usize,
 }
 
 struct DirectXGlobalElements {
@@ -314,7 +328,7 @@ impl D3D11Renderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, resources.color_mode)
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
@@ -418,11 +432,6 @@ impl D3D11Renderer {
         }
     }
 
-    fn clear_color(&self, background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
-        let is_hdr = self.color_mode() == WindowColorMode::HdrScRgb;
-        clear_color(background_appearance, is_hdr, self.sdr_white_scale())
-    }
-
     /// Submits recorded commands to the GPU without waiting for them.
     pub(crate) fn flush(&self) {
         if let Some(devices) = &self.devices {
@@ -445,25 +454,37 @@ impl D3D11Renderer {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_ui_layer(&self) -> bool {
+        self.ui_layer().is_ok()
+    }
+
+    #[cfg(test)]
     pub(crate) fn external_surfaces(&self) -> &ExternalSurfaces {
         &self.external_surfaces
     }
 
-    fn pre_draw(
-        &mut self,
-        clear_color: &[f32; 4],
-        depth_scale: f32,
-        text_stroke_firmness: f32,
-    ) -> Result<()> {
+    fn pre_draw(&mut self, depth_scale: f32, text_stroke_firmness: f32) -> Result<()> {
         let sdr_white_scale = self.sdr_white_scale();
         {
             let devices = self.devices.as_ref().expect("devices missing");
             let resources = self.resources.as_mut().expect("resources missing");
             if resources.depth_stencil_texture.is_none() || resources.depth_stencil_view.is_none() {
                 let (depth_stencil_texture, depth_stencil_view) =
-                    create_depth_stencil_texture_and_view(&devices.device, self.width, self.height)?;
+                    create_depth_stencil_texture_and_view(
+                        &devices.device,
+                        self.width,
+                        self.height,
+                    )?;
                 resources.depth_stencil_texture = Some(depth_stencil_texture);
                 resources.depth_stencil_view = depth_stencil_view;
+            }
+            if resources.ui_layer.is_none() {
+                resources.ui_layer = HdrUiLayer::for_mode(
+                    resources.color_mode,
+                    &devices.device,
+                    self.width,
+                    self.height,
+                )?;
             }
         }
         let resources = self.resources.as_ref().expect("resources missing");
@@ -495,26 +516,6 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
-            device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
-                D3D11_CLEAR_DEPTH.0,
-                0.0,
-                0,
-            );
-            device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
             device_context.RSSetState(&self.globals.rasterizer);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
@@ -524,6 +525,42 @@ impl D3D11Renderer {
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
+        Ok(())
+    }
+
+    /// Clears `target` and the depth buffer, and makes them what the UI is drawn into.
+    fn begin_ui(&self, target: &ID3D11RenderTargetView, clear_color: &[f32; 4]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let depth_stencil_view = resources
+            .depth_stencil_view
+            .as_ref()
+            .context("missing depth stencil view")?;
+        // SAFETY: both views belong to the context's device.
+        unsafe {
+            devices
+                .device_context
+                .ClearRenderTargetView(target, clear_color);
+            devices.device_context.ClearDepthStencilView(
+                depth_stencil_view,
+                D3D11_CLEAR_DEPTH.0,
+                0.0,
+                0,
+            );
+        }
+        self.bind_ui_target(target)
+    }
+
+    fn bind_ui_target(&self, target: &ID3D11RenderTargetView) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        // SAFETY: both views belong to the context's device.
+        unsafe {
+            devices.device_context.OMSetRenderTargets(
+                Some(&[Some(target.clone())]),
+                resources.depth_stencil_view.as_ref(),
+            )
+        };
         Ok(())
     }
 
@@ -591,7 +628,7 @@ impl D3D11Renderer {
         .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, resources.color_mode)
             .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
@@ -625,98 +662,192 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, self.clear_color(background_appearance))?;
+        self.render(scene, clear_color(background_appearance))?;
         self.present()
     }
 
-    /// Clear the render target to `clear_color` and encode every
+    /// Clear the frame to `clear_color`, which is in sRGB whatever the color mode, and encode every
     /// primitive batch of `scene` into it, without presenting. Shared by
     /// [`draw`](Self::draw) (which then presents) and
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale, scene.text_stroke_firmness)?;
+        self.pre_draw(depth_scale, scene.text_stroke_firmness)?;
         self.upload_scene_buffers(scene)?;
 
-        let annotation = self
-            .devices
-            .as_ref()
-            .and_then(|devices| devices.annotation.clone())
-            .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
-
-        if !scene.quads.is_empty() {
-            let _annotation = annotation.as_ref().map(|annotation| {
-                Annotation::new(
-                    annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
-                )
-            });
-            self.draw_opaque_quads(scene.quads.len())?;
-        }
-
-        let mut quad_cursor: u32 = 0;
-        let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            let _annotation = annotation
+        let progress = SceneProgress {
+            annotation: self
+                .devices
                 .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
-
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
-            }
-
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
-            }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
+                .and_then(|devices| devices.annotation.clone())
+                .filter(|annotation| unsafe { annotation.GetStatus().as_bool() }),
+            depth_scale,
+            quad_cursor: 0,
+            path_tile_cursor: 0,
+        };
+        match self.color_mode() {
+            WindowColorMode::Sdr => self.draw_sdr_scene(scene, &clear_color, progress)?,
+            WindowColorMode::HdrScRgb => self.draw_hdr_scene(scene, &clear_color, progress)?,
         }
         self.external_surfaces.signal_sampled();
         self.discard_depth_buffer();
         Ok(())
+    }
+
+    fn draw_sdr_scene(
+        &mut self,
+        scene: &Scene,
+        clear_color: &[f32; 4],
+        mut progress: SceneProgress,
+    ) -> Result<()> {
+        self.begin_ui(&self.frame_view()?, clear_color)?;
+        self.draw_opaque_quads(0..scene.quads.len(), &progress)?;
+        for batch in scene.batches() {
+            self.draw_batch(scene, &batch, &mut progress)?;
+        }
+        Ok(())
+    }
+
+    /// Draws surfaces straight into the frame, and the UI through a layer that's added to it last.
+    /// See [`crate::hdr_ui_layer`].
+    fn draw_hdr_scene(
+        &mut self,
+        scene: &Scene,
+        clear_color: &[f32; 4],
+        mut progress: SceneProgress,
+    ) -> Result<()> {
+        let frame = self.frame_view()?;
+        let ui_target = self.ui_layer()?.render_target_view().clone();
+        let mode = if scene.surfaces.is_empty() {
+            CompositeMode::Replace
+        } else {
+            // The layer brings the window's background, so the frame itself starts out empty.
+            let devices = self.devices.as_ref().context("devices missing")?;
+            // SAFETY: the view belongs to the context's device.
+            unsafe {
+                devices
+                    .device_context
+                    .ClearRenderTargetView(&frame, &[0.0; 4])
+            };
+            CompositeMode::Over
+        };
+        self.begin_ui(&ui_target, clear_color)?;
+
+        let is_surfaces = |batch: &PrimitiveBatch| matches!(batch, PrimitiveBatch::Surfaces(_));
+        let batches: Vec<_> = scene.batches().collect();
+        for run in batches.chunk_by(|a, b| is_surfaces(a) == is_surfaces(b)) {
+            if !run.iter().any(is_surfaces) {
+                self.bind_ui_target(&ui_target)?;
+                // Opaque quads are drawn ahead of their run rather than of the whole scene, since
+                // a surface would otherwise take the ones above it along into the frame. Later
+                // quads have greater depths, so the depth buffer stays valid across runs.
+                let start = progress.quad_cursor as usize;
+                let count: usize = run.iter().map(quad_count).sum();
+                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.draw_opaque_quads(start..start + count, &progress)?;
+            }
+            for batch in run {
+                self.draw_batch(scene, batch, &mut progress)?;
+            }
+        }
+
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        self.hdr_ui_pipeline()?.composite(
+            &devices.device_context,
+            self.ui_layer()?,
+            &frame,
+            &resources.viewport,
+            mode,
+        );
+        Ok(())
+    }
+
+    /// The view that draws into the frame itself.
+    fn frame_view(&self) -> Result<ID3D11RenderTargetView> {
+        self.resources
+            .as_ref()
+            .and_then(|resources| resources.render_target_view.clone())
+            .context("missing render target view")
+    }
+
+    fn ui_layer(&self) -> Result<&HdrUiLayer> {
+        self.resources
+            .as_ref()
+            .and_then(|resources| resources.ui_layer.as_ref())
+            .context("missing the UI layer of HDR frames")
+    }
+
+    fn hdr_ui_pipeline(&self) -> Result<&HdrUiPipeline> {
+        self.pipelines
+            .hdr_ui
+            .as_ref()
+            .context("missing the UI pipeline of HDR frames")
+    }
+
+    fn draw_batch(
+        &mut self,
+        scene: &Scene,
+        batch: &PrimitiveBatch,
+        progress: &mut SceneProgress,
+    ) -> Result<()> {
+        let _annotation = progress
+            .annotation
+            .as_ref()
+            .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+
+        // Quad shaders assign each quad its own depth.
+        // In every other batch type, the depth is fixed to the position of the quad cursor.
+        if matches!(batch, PrimitiveBatch::Quads(_)) {
+            self.set_viewport_depth_range(0.0, 1.0)?;
+        } else {
+            let depth = quad_depth(progress.quad_cursor, progress.depth_scale);
+            self.set_viewport_depth_range(depth, depth)?;
+        }
+
+        match batch {
+            PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+            PrimitiveBatch::Quads(range) => {
+                progress.quad_cursor += range.len() as u32;
+                self.draw_quads(range.start, range.len())
+            }
+            PrimitiveBatch::Paths(range) => {
+                let tiles_start = progress.path_tile_cursor;
+                progress.path_tile_cursor += scene.paths[range.clone()]
+                    .iter()
+                    .map(PaintedPath::tile_count)
+                    .sum::<usize>();
+                self.draw_paths(tiles_start..progress.path_tile_cursor)
+            }
+            PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                self.draw_monochrome_sprites(*texture_id, range.start, range.len())
+            }
+            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                self.draw_subpixel_sprites(*texture_id, range.start, range.len())
+            }
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                self.draw_polychrome_sprites(*texture_id, range.start, range.len())
+            }
+            PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range.clone()]),
+            // Native views are only composited on macOS.
+            PrimitiveBatch::NativeViews(_) => Ok(()),
+        }
+        .with_context(|| {
+            format!(
+                "scene too large:\
+                {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                scene.paths.len(),
+                scene.shadows.len(),
+                scene.quads.len(),
+                scene.underlines.len(),
+                scene.monochrome_sprites.len(),
+                scene.subpixel_sprites.len(),
+                scene.polychrome_sprites.len(),
+                scene.surfaces.len(),
+            )
+        })
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -737,7 +868,7 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
-        self.render(scene, self.clear_color(background_appearance))?;
+        self.render(scene, clear_color(background_appearance))?;
         self.read_render_target(background_appearance)
     }
 
@@ -837,16 +968,25 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quad_range: Range<usize>, progress: &SceneProgress) -> Result<()> {
+        if quad_range.is_empty() {
+            return Ok(());
+        }
+        let _annotation = progress.annotation.as_ref().map(|annotation| {
+            Annotation::new(
+                annotation,
+                HSTRING::from(format!("opaque quads ({})", quad_range.len())),
+            )
+        });
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.opaque_quad_pipeline.draw(
+        self.pipelines.opaque_quad_pipeline.draw_range(
             &devices.device_context,
             &self.pipelines.quad_pipeline,
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quad_range.start as u32..quad_range.end as u32,
         )
     }
 
@@ -874,6 +1014,7 @@ impl D3D11Renderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
+        resources.ui_layer.take();
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -911,9 +1052,11 @@ impl D3D11Renderer {
         let table_len = gpui::gradient_table_len();
         if table_len > self.pipelines.gradient_stops_uploaded {
             let stops = gpui::gradient_table();
-            self.pipelines
-                .gradient_stops
-                .write(&devices.device, &devices.device_context, &stops)?;
+            self.pipelines.gradient_stops.write(
+                &devices.device,
+                &devices.device_context,
+                &stops,
+            )?;
             self.pipelines.gradient_stops_uploaded = stops.len();
         }
         if !scene.rounded_clips.is_empty() {
@@ -1167,6 +1310,9 @@ impl D3D11Renderer {
         if draws.instances.is_empty() {
             return Ok(());
         }
+        if self.color_mode() == WindowColorMode::HdrScRgb {
+            self.move_ui_beneath(&draws.instances)?;
+        }
         let devices = self.devices.as_ref().context("devices missing")?;
         let pipeline = &mut self.pipelines.surfaces;
         pipeline.update_buffer(&devices.device, &devices.device_context, &draws.instances)?;
@@ -1185,6 +1331,25 @@ impl D3D11Renderer {
             )?;
         }
         Ok(())
+    }
+
+    /// Moves the UI that `surfaces` are about to cover from the UI layer into the frame, and binds
+    /// the frame for drawing them.
+    fn move_ui_beneath(&self, surfaces: &[SurfaceInstance]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let (frame, layer) = (self.frame_view()?, self.ui_layer()?);
+        let pipeline = self.hdr_ui_pipeline()?;
+        for surface in surfaces {
+            if let Some(area) = surface.covered_area(&resources.viewport) {
+                pipeline.composite(context, layer, &frame, &area, CompositeMode::Over);
+                pipeline.erase(context, layer, &area);
+            }
+        }
+        // SAFETY: the view belongs to the context's device.
+        unsafe { context.OMSetRenderTargets(Some(&[Some(frame)]), None) };
+        self.set_viewport_depth_range(0.0, 1.0)
     }
 
     /// Returns the specifications of the GPU used by this renderer.
@@ -1227,7 +1392,7 @@ impl D3D11Renderer {
         self.skip_draws = false;
     }
 
-    /// Drops transient depth-stencil resources, flushes deferred D3D11 destructions, and
+    /// Drops the transient depth-stencil and UI layer resources, flushes deferred D3D11 destructions, and
     /// invokes `IDXGIDevice3::Trim()` while keeping the swap chain alive for flicker-free restore.
     pub fn trim_gpu_memory(&mut self) {
         let Some(devices) = self.devices.as_ref() else {
@@ -1237,6 +1402,7 @@ impl D3D11Renderer {
             unsafe { devices.device_context.OMSetRenderTargets(None, None) };
             resources.depth_stencil_view.take();
             resources.depth_stencil_texture.take();
+            resources.ui_layer.take();
         }
         unsafe {
             devices.device_context.ClearState();
@@ -1274,6 +1440,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture: Some(depth_stencil_texture),
             depth_stencil_view,
+            ui_layer: HdrUiLayer::for_mode(color_mode, &devices.device, width, height)?,
             viewport,
         })
     }
@@ -1302,13 +1469,14 @@ impl DirectXResources {
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = Some(depth_stencil_texture);
         self.depth_stencil_view = depth_stencil_view;
+        self.ui_layer = HdrUiLayer::for_mode(self.color_mode, &devices.device, width, height)?;
         self.viewport = viewport;
         Ok(())
     }
 }
 
 impl DirectXRenderPipelines {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device, color_mode: WindowColorMode) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -1386,6 +1554,7 @@ impl DirectXRenderPipelines {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            hdr_ui: HdrUiPipeline::for_mode(color_mode, device)?,
         })
     }
 }
@@ -1658,22 +1827,23 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
+    /// Draws a range of quads, last first. The vertex shader drops all but opaque
     /// rectangles.
-    fn draw(
+    fn draw_range(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quad_range: Range<u32>,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quad_range.is_empty() {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = quad_range.end - quad_range.start;
+        quad_pipeline.ensure_range(quad_range.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, quad_range.end - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1685,6 +1855,13 @@ impl OpaqueQuadPipeline {
         );
         unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
         Ok(())
+    }
+}
+
+fn quad_count(batch: &PrimitiveBatch) -> usize {
+    match batch {
+        PrimitiveBatch::Quads(range) => range.len(),
+        _ => 0,
     }
 }
 
@@ -1978,7 +2155,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
 }
 
 /// Blends colors that were already multiplied by their alpha.
-fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+pub(crate) fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -1995,7 +2172,7 @@ fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11Blend
 }
 
 #[inline]
-fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+pub(crate) fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = false.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -2062,7 +2239,10 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
 }
 
 #[inline]
-fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
+pub(crate) fn create_vertex_shader(
+    device: &ID3D11Device,
+    bytes: &[u8],
+) -> Result<ID3D11VertexShader> {
     unsafe {
         let mut shader = None;
         device.CreateVertexShader(bytes, None, Some(&mut shader))?;
@@ -2071,7 +2251,10 @@ fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Ver
 }
 
 #[inline]
-fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11PixelShader> {
+pub(crate) fn create_fragment_shader(
+    device: &ID3D11Device,
+    bytes: &[u8],
+) -> Result<ID3D11PixelShader> {
     unsafe {
         let mut shader = None;
         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
@@ -2206,6 +2389,8 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         Surface,
+        UiComposite,
+        UiErase,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2252,6 +2437,12 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::Surface, ShaderStage::Vertex) => compiled_shader!("surface_vs"),
             (ShaderModule::Surface, ShaderStage::Fragment) => compiled_shader!("surface_ps"),
+            (ShaderModule::UiComposite, ShaderStage::Vertex) => compiled_shader!("ui_composite_vs"),
+            (ShaderModule::UiComposite, ShaderStage::Fragment) => {
+                compiled_shader!("ui_composite_ps")
+            }
+            (ShaderModule::UiErase, ShaderStage::Vertex) => compiled_shader!("ui_erase_vs"),
+            (ShaderModule::UiErase, ShaderStage::Fragment) => compiled_shader!("ui_erase_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

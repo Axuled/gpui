@@ -31,7 +31,7 @@ use super::{MAX_REGISTERED_SURFACES, dxgi_format};
 use crate::D3D11HeadlessRenderer;
 use crate::directx_devices::{DirectXDevices, adapter_luid};
 
-const TARGET: Size<DevicePixels> = Size {
+pub(crate) const TARGET: Size<DevicePixels> = Size {
     width: DevicePixels(64),
     height: DevicePixels(64),
 };
@@ -40,7 +40,7 @@ const SIDE: u32 = 32;
 /// Where surfaces are drawn, on both axes.
 const ORIGIN: f32 = 8.0;
 
-const HDR_DISPLAY: HdrDisplayInfo = HdrDisplayInfo {
+pub(crate) const HDR_DISPLAY: HdrDisplayInfo = HdrDisplayInfo {
     is_hdr: true,
     sdr_white_nits: 200.0,
     max_luminance_nits: 1000.0,
@@ -53,7 +53,7 @@ const WHITE: [f32; 4] = [1.0; 4];
 const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// A device other than the renderer's that draws into textures it shares.
-struct Producer {
+pub(crate) struct Producer {
     devices: DirectXDevices,
     format: GpuSurfaceFormat,
     textures: Vec<ID3D11Texture2D>,
@@ -68,7 +68,7 @@ struct ProducerFence {
 }
 
 impl Producer {
-    fn new(format: GpuSurfaceFormat, slots: usize) -> Result<Self> {
+    pub(crate) fn new(format: GpuSurfaceFormat, slots: usize) -> Result<Self> {
         let devices = DirectXDevices::new()?;
         let mut textures = Vec::new();
         let mut texture_handles = Vec::new();
@@ -87,7 +87,7 @@ impl Producer {
         })
     }
 
-    fn desc(&self) -> GpuSurfaceDesc {
+    pub(crate) fn desc(&self) -> GpuSurfaceDesc {
         GpuSurfaceDesc {
             width: SIDE,
             height: SIDE,
@@ -107,7 +107,7 @@ impl Producer {
     }
 
     /// Fills a slot with one color, and signals `value` once that's done.
-    fn fill(&self, slot: usize, color: [f32; 4], value: u64) -> Result<()> {
+    pub(crate) fn fill(&self, slot: usize, color: [f32; 4], value: u64) -> Result<()> {
         let mut view = None;
         // SAFETY: the texture is a render target of this device.
         unsafe {
@@ -222,7 +222,7 @@ fn shared_texture(
     }
 }
 
-fn frame(slot_index: usize, value: u64) -> GpuSurfaceFrame {
+pub(crate) fn frame(slot_index: usize, value: u64) -> GpuSurfaceFrame {
     GpuSurfaceFrame {
         slot_index,
         wait_fence_value: value,
@@ -237,7 +237,7 @@ fn square(origin: f32, side: f32) -> Bounds<ScaledPixels> {
     }
 }
 
-fn painted(handle: GpuSurfaceHandle) -> PaintSurface {
+pub(crate) fn painted(handle: GpuSurfaceHandle) -> PaintSurface {
     let bounds = square(ORIGIN, SIDE as f32);
     PaintSurface {
         order: 0,
@@ -250,7 +250,7 @@ fn painted(handle: GpuSurfaceHandle) -> PaintSurface {
     }
 }
 
-fn solid_quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
+pub(crate) fn solid_quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Quad {
     Quad {
         order: 0,
         border_style: BorderStyle::Solid,
@@ -274,7 +274,7 @@ fn scene_with(surface: PaintSurface) -> Scene {
 }
 
 /// A rendered frame, as red, green, blue and alpha in the render target's own encoding.
-struct Frame(Vec<[f32; 4]>);
+pub(crate) struct Frame(pub(crate) Vec<[f32; 4]>);
 
 impl Frame {
     #[track_caller]
@@ -291,7 +291,7 @@ impl Frame {
     }
 }
 
-fn render(renderer: &mut D3D11HeadlessRenderer, scene: &Scene) -> Result<Frame> {
+pub(crate) fn render(renderer: &mut D3D11HeadlessRenderer, scene: &Scene) -> Result<Frame> {
     renderer.render_scene(scene, TARGET)?;
     let color_mode = renderer.renderer().color_mode();
     let (_, _, bytes) = renderer.renderer().read_render_target_bytes()?;
@@ -304,7 +304,7 @@ fn render(renderer: &mut D3D11HeadlessRenderer, scene: &Scene) -> Result<Frame> 
     }))
 }
 
-fn hdr_renderer() -> Result<D3D11HeadlessRenderer> {
+pub(crate) fn hdr_renderer() -> Result<D3D11HeadlessRenderer> {
     D3D11HeadlessRenderer::with_color_mode(WindowColorMode::HdrScRgb, HDR_DISPLAY)
 }
 

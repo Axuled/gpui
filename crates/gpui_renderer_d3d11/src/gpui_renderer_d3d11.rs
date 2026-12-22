@@ -6,6 +6,7 @@ mod directx_devices;
 mod directx_renderer;
 mod external_surface;
 mod hdr;
+mod hdr_ui_layer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
 

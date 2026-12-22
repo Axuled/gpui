@@ -62,17 +62,11 @@ fn set_scrgb_color_space(swap_chain: &IDXGISwapChain1) -> Result<()> {
     Ok(())
 }
 
-/// The color a window's frame starts from before the scene is drawn.
-pub(crate) fn clear_color(
-    background_appearance: WindowBackgroundAppearance,
-    is_hdr: bool,
-    sdr_white_scale: f32,
-) -> [f32; 4] {
+/// The sRGB color a window's frame starts from before the scene is drawn. HDR frames convert it
+/// together with the UI.
+pub(crate) fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
     match background_appearance {
-        WindowBackgroundAppearance::Opaque => {
-            let white = if is_hdr { sdr_white_scale } else { 1.0 };
-            [white, white, white, 1.0]
-        }
+        WindowBackgroundAppearance::Opaque => [1.0; 4],
         _ => [0.0; 4],
     }
 }
@@ -179,15 +173,13 @@ mod tests {
     }
 
     #[test]
-    fn opaque_windows_clear_to_the_ui_white() {
-        let opaque = WindowBackgroundAppearance::Opaque;
-        assert_eq!(clear_color(opaque, false, 2.5), [1.0; 4]);
-        assert_eq!(clear_color(opaque, true, 2.5), [2.5, 2.5, 2.5, 1.0]);
-        for see_through in [
-            WindowBackgroundAppearance::Transparent,
-            WindowBackgroundAppearance::Blurred,
+    fn only_opaque_windows_start_from_white() {
+        for (background, expected) in [
+            (WindowBackgroundAppearance::Opaque, [1.0; 4]),
+            (WindowBackgroundAppearance::Transparent, [0.0; 4]),
+            (WindowBackgroundAppearance::Blurred, [0.0; 4]),
         ] {
-            assert_eq!(clear_color(see_through, true, 2.5), [0.0; 4]);
+            assert_eq!(clear_color(background), expected, "{background:?}");
         }
     }
 

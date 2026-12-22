@@ -144,7 +144,8 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        // Subpixel coverage only blends correctly with sRGB-encoded colors.
+        // Subpixel text has no single alpha, so it can't be blended into the transparent parts of
+        // an HDR frame's UI layer, such as those above a surface.
         self.renderer.color_mode() == WindowColorMode::Sdr
     }
 

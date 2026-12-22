@@ -14,8 +14,9 @@ use windows::Win32::{
     Graphics::{
         Direct3D11::{
             D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
-            D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext,
-            ID3D11DeviceContext4, ID3D11Fence, ID3D11ShaderResourceView, ID3D11Texture2D,
+            D3D11_TEXTURE2D_DESC, D3D11_VIEWPORT, ID3D11Device, ID3D11Device1, ID3D11Device5,
+            ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11ShaderResourceView,
+            ID3D11Texture2D,
         },
         Dxgi::Common::{
             DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -46,6 +47,26 @@ pub(crate) struct SurfaceInstance {
 }
 
 const _: () = assert!(std::mem::size_of::<SurfaceInstance>() == 64);
+
+impl SurfaceInstance {
+    /// The pixels of `frame` that drawing this surface can touch, or `None` if there are none.
+    /// Rounded corners aren't cut out.
+    pub(crate) fn covered_area(&self, frame: &D3D11_VIEWPORT) -> Option<D3D11_VIEWPORT> {
+        let visible = self.bounds.intersect(&self.content_mask);
+        let corner = visible.bottom_right();
+        let left = visible.origin.x.0.floor().max(0.0);
+        let top = visible.origin.y.0.floor().max(0.0);
+        let right = corner.x.0.ceil().min(frame.Width);
+        let bottom = corner.y.0.ceil().min(frame.Height);
+        (left < right && top < bottom).then_some(D3D11_VIEWPORT {
+            TopLeftX: left,
+            TopLeftY: top,
+            Width: right - left,
+            Height: bottom - top,
+            ..*frame
+        })
+    }
+}
 
 /// What to draw for one batch: `views[i]` is the texture of `instances[i]`.
 #[derive(Default)]
@@ -415,4 +436,4 @@ fn nt_handle(handle: isize) -> HANDLE {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
