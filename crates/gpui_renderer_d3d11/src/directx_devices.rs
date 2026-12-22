@@ -72,6 +72,16 @@ impl DirectXDevices {
     }
 }
 
+/// An adapter's LUID as the bytes that Vulkan reports in `VkPhysicalDeviceIDProperties`.
+pub(crate) fn adapter_luid(adapter: &IDXGIAdapter1) -> Option<[u8; 8]> {
+    // SAFETY: the adapter is alive, and the call has no other requirements.
+    let luid = unsafe { adapter.GetDesc1() }.log_err()?.AdapterLuid;
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    Some(bytes)
+}
+
 #[inline]
 fn check_debug_layer_available() -> bool {
     #[cfg(debug_assertions)]

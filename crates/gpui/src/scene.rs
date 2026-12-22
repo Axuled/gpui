@@ -8,8 +8,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, GpuSurfaceHandle, Hsla, Path,
+    PathCurve, PathTile, Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix,
+    path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -389,6 +390,7 @@ impl Scene {
             Primitive::Surface(surface) => {
                 let mut surface = surface.clone();
                 surface.order = order;
+                surface.rounded_clip = resolve_clip(surface.rounded_clip);
                 self.surfaces.push(surface);
             }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
@@ -781,7 +783,8 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => sprite.rounded_clip,
             Primitive::SubpixelSprite(sprite) => sprite.rounded_clip,
             Primitive::PolychromeSprite(sprite) => sprite.rounded_clip,
-            Primitive::Surface(_) | Primitive::NativeView(_) => 0,
+            Primitive::Surface(surface) => surface.rounded_clip,
+            Primitive::NativeView(_) => 0,
         }
     }
 
@@ -794,7 +797,8 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => sprite.rounded_clip = clip_id,
             Primitive::SubpixelSprite(sprite) => sprite.rounded_clip = clip_id,
             Primitive::PolychromeSprite(sprite) => sprite.rounded_clip = clip_id,
-            Primitive::Surface(_) | Primitive::NativeView(_) => {}
+            Primitive::Surface(surface) => surface.rounded_clip = clip_id,
+            Primitive::NativeView(_) => {}
         }
     }
 
@@ -1355,10 +1359,23 @@ impl From<PolychromeSprite> for Primitive {
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
+    /// Where the whole surface goes, including parts that `content_mask` hides.
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub rounded_clip: u32,
+    pub opacity: f32,
+    pub content: PaintSurfaceContent,
+}
+
+/// What a [`PaintSurface`] shows.
+#[derive(Clone, Debug)]
+pub enum PaintSurfaceContent {
+    /// A CoreVideo image buffer
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    ImageBuffer(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>),
+    /// A texture registered with [`crate::Window::register_gpu_surface`]
+    Gpu(GpuSurfaceHandle),
 }
 
 impl From<PaintSurface> for Primitive {

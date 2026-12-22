@@ -2,6 +2,7 @@
 
 mod direct_manipulation;
 mod events;
+mod pointer_lock;
 mod registry;
 
 use std::{
@@ -40,6 +41,7 @@ use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
+use crate::hdr::hdr_display_info;
 use crate::keyboard::{current_capslock, current_modifiers};
 use crate::messages::{
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
@@ -50,6 +52,7 @@ use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
+use crate::window::pointer_lock::PointerLockState;
 use gpui::*;
 
 pub(crate) use registry::WindowRegistry;
@@ -196,6 +199,7 @@ struct WindowsWindowState {
     pending_caption_cancel: Cell<Option<Task<()>>>,
 
     display: Cell<WindowsDisplay>,
+    hdr_display_info: Cell<HdrDisplayInfo>,
     /// An explicit placement or a restore is already sized for the destination.
     /// WM_DPICHANGED must only adjust its invisible borders, not scale it again.
     pending_dpi_change_frame: Cell<Option<Bounds<DevicePixels>>>,
@@ -203,6 +207,7 @@ struct WindowsWindowState {
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
+    pointer_lock: PointerLockState,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
@@ -241,13 +246,15 @@ impl WindowsWindowState {
         appearance: WindowAppearance,
         border_offset: WindowBorderOffset,
         off_screen: bool,
+        color_mode: WindowColorMode,
     ) -> Result<Self> {
         let scale_factor = scale_override().unwrap_or_else(|| {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         });
         let restore_from_minimized = None;
-        let renderer = graphics.create_renderer(hwnd)?;
+        let hdr_display_info = hdr_display_info(display.handle);
+        let renderer = graphics.create_renderer(hwnd, color_mode, hdr_display_info)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -290,15 +297,22 @@ impl WindowsWindowState {
             caption_button_press: Cell::new(caption_button_press),
             pending_caption_cancel: Cell::new(None),
             display: Cell::new(display),
+            hdr_display_info: Cell::new(hdr_display_info),
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
             hwnd,
             direct_manipulation,
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
+            pointer_lock: PointerLockState::default(),
             pending_external_drag: RefCell::new(None),
             off_screen,
         })
+    }
+
+    /// Subpixel coverage only blends correctly with sRGB-encoded colors.
+    fn supports_subpixel_text(&self) -> bool {
+        self.renderer.borrow().color_mode() == WindowColorMode::Sdr
     }
 
     #[inline]
@@ -523,6 +537,7 @@ impl WindowsWindowInner {
     }
 
     pub(crate) fn apply_cursor(&self, cursor: Option<HCURSOR>) -> bool {
+        let cursor = cursor.filter(|_| !self.is_pointer_locked());
         // SAFETY: The window and the shared system cursor belong to the live UI thread.
         unsafe {
             if self.state.resizing_cursor.get() || !IsWindowEnabled(self.hwnd).as_bool() {
@@ -575,6 +590,7 @@ impl WindowsWindowInner {
             context.appearance,
             context.border_offset.clone(),
             context.off_screen,
+            context.color_mode,
         )?;
 
         Ok(Rc::new(Self {
@@ -834,6 +850,9 @@ struct Callbacks {
     close: Cell<Option<Box<dyn FnOnce()>>>,
     hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
     appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+    hdr_display_change: Cell<Option<Box<dyn FnMut(HdrDisplayInfo)>>>,
+    gpu_device_lost: Cell<Option<Box<dyn FnMut()>>>,
+    on_pointer_lock_change: Cell<Option<Box<dyn FnMut(bool)>>>,
 }
 
 struct WindowCreateContext {
@@ -852,6 +871,7 @@ struct WindowCreateContext {
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
     off_screen: bool,
+    color_mode: WindowColorMode,
 }
 
 impl WindowResources {
@@ -1026,6 +1046,7 @@ impl WindowResources {
             border_offset,
             restore,
             off_screen,
+            color_mode: params.color_mode,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -1100,6 +1121,10 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.active_status_change.take();
         self.inner.state.callbacks.visibility_change.take();
         self.inner.state.callbacks.request_frame.take();
+        self.inner.state.callbacks.hdr_display_change.take();
+        self.inner.state.callbacks.gpu_device_lost.take();
+        self.inner.state.callbacks.on_pointer_lock_change.take();
+        self.inner.release_pointer_lock();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         let this = self.inner.clone();
@@ -1412,7 +1437,75 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        true
+        self.state.supports_subpixel_text()
+    }
+
+    fn color_mode(&self) -> WindowColorMode {
+        self.state.renderer.borrow().color_mode()
+    }
+
+    fn hdr_display_info(&self) -> HdrDisplayInfo {
+        self.state.hdr_display_info.get()
+    }
+
+    fn on_hdr_display_change(&self, callback: Box<dyn FnMut(HdrDisplayInfo)>) {
+        self.state.callbacks.hdr_display_change.set(Some(callback));
+    }
+
+    fn gpu_adapter_luid(&self) -> Option<[u8; 8]> {
+        self.state.renderer.borrow().adapter_luid()
+    }
+
+    fn register_gpu_surface(&self, desc: GpuSurfaceDesc) -> Result<GpuSurfaceHandle> {
+        self.state.renderer.borrow_mut().register_gpu_surface(&desc)
+    }
+
+    fn update_gpu_surface(
+        &self,
+        handle: GpuSurfaceHandle,
+        desc: GpuSurfaceDesc,
+    ) -> Result<GpuSurfaceHandle> {
+        self.state
+            .renderer
+            .borrow_mut()
+            .update_gpu_surface(handle, &desc)
+    }
+
+    fn present_gpu_surface(&self, handle: GpuSurfaceHandle, frame: GpuSurfaceFrame) -> Result<()> {
+        self.state
+            .renderer
+            .borrow_mut()
+            .present_gpu_surface(handle, frame)
+    }
+
+    fn unregister_gpu_surface(&self, handle: GpuSurfaceHandle) {
+        self.state
+            .renderer
+            .borrow_mut()
+            .unregister_gpu_surface(handle);
+    }
+
+    fn on_gpu_device_lost(&self, callback: Box<dyn FnMut()>) {
+        self.state.callbacks.gpu_device_lost.set(Some(callback));
+    }
+
+    fn request_pointer_lock(&self, options: PointerLockOptions) -> bool {
+        self.inner.request_pointer_lock(options)
+    }
+
+    fn release_pointer_lock(&self) {
+        self.inner.release_pointer_lock();
+    }
+
+    fn is_pointer_locked(&self) -> bool {
+        self.inner.is_pointer_locked()
+    }
+
+    fn on_pointer_lock_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.state
+            .callbacks
+            .on_pointer_lock_change
+            .set(Some(callback));
     }
 
     fn get_title(&self) -> String {
@@ -2627,6 +2720,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     mod input;
+    mod pointer_lock;
 
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
@@ -3468,10 +3562,133 @@ mod tests {
         )?
     }
 
+    /// Runs on whatever display the machine has, since any of them can show HDR swap chains.
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn hdr_windows_present_and_follow_their_display_and_device() -> anyhow::Result<()> {
+        use crate::{graphics::GraphicsSession, messages::WM_GPUI_GPU_DEVICE_LOST};
+        use gpui::{
+            AppContext, DevicePixels, Empty, GpuSurfaceDesc, GpuSurfaceFormat, GpuSurfaceSlotDesc,
+            HdrDisplayInfo, Scene, SurfaceAlphaMode, SurfaceColorSpace, WindowBackgroundAppearance,
+            WindowBounds, WindowColorMode, WindowOptions,
+        };
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, WM_DISPLAYCHANGE},
+        };
+
+        let unknown_surface = || GpuSurfaceDesc {
+            width: 16,
+            height: 16,
+            format: GpuSurfaceFormat::B8G8R8A8Unorm,
+            color_space: SurfaceColorSpace::Srgb,
+            alpha_mode: SurfaceAlphaMode::Opaque,
+            slots: vec![GpuSurfaceSlotDesc {
+                shared_nt_handle: 0x7ffffff0,
+            }],
+            producer_fence_nt_handle: None,
+            consumer_fence_nt_handle: None,
+        };
+        const DISPLAY: HdrDisplayInfo = HdrDisplayInfo {
+            is_hdr: true,
+            sdr_white_nits: 321.0,
+            max_luminance_nits: 654.0,
+        };
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                for (disable_direct_composition, color_mode) in [
+                    (false, WindowColorMode::HdrScRgb),
+                    (true, WindowColorMode::HdrScRgb),
+                    (false, WindowColorMode::Sdr),
+                ] {
+                    let session = GraphicsSession::new(disable_direct_composition)?;
+                    platform.set_graphics_for_test(session.clone());
+                    let options = WindowOptions {
+                        show: false,
+                        color_mode,
+                        ..Default::default()
+                    };
+                    let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    let events = Rc::new(RefCell::new(Vec::new()));
+                    let (hwnd, luid) = window.update(cx, |_, window, _| {
+                        anyhow::ensure!(window.color_mode() == color_mode);
+                        // Registering reaches Direct3D, which refuses a handle it doesn't know.
+                        let error = window.register_gpu_surface(unknown_surface()).unwrap_err();
+                        anyhow::ensure!(error.to_string() == "opening GPU surface slot 0");
+                        let log = events.clone();
+                        window
+                            .observe_hdr_display_change(move |info, _, _| {
+                                log.borrow_mut().push(Some(info));
+                            })
+                            .detach();
+                        let log = events.clone();
+                        window
+                            .observe_gpu_device_lost(move |_, _| log.borrow_mut().push(None))
+                            .detach();
+                        Ok((window_hwnd(window), window.gpu_adapter_luid()))
+                    })??;
+                    anyhow::ensure!(luid.is_some() && luid == session.adapter_luid());
+
+                    let inner = platform.window_for_test(hwnd).unwrap();
+                    let is_sdr = color_mode == WindowColorMode::Sdr;
+                    anyhow::ensure!(inner.state.supports_subpixel_text() == is_sdr);
+                    let actual = inner.state.hdr_display_info.get();
+                    let present = || {
+                        let mut renderer = inner.state.renderer.borrow_mut();
+                        renderer.mark_drawable();
+                        renderer.draw(&Scene::default(), WindowBackgroundAppearance::Opaque)
+                    };
+                    present()?;
+                    let resized = size(DevicePixels(123), DevicePixels(45));
+                    inner.state.renderer.borrow_mut().resize(resized);
+                    present()?;
+
+                    inner.set_hdr_display_info(DISPLAY);
+                    inner.set_hdr_display_info(DISPLAY);
+                    anyhow::ensure!(events.take() == [Some(DISPLAY)]);
+                    // The real display hasn't changed, so asking it again undoes that.
+                    // SAFETY: the HWND is live on this thread.
+                    unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None) };
+                    cx.foreground_executor().spawn(async {}).await;
+                    anyhow::ensure!(events.take() == [Some(actual)]);
+
+                    let recovered = GraphicsSession::new(disable_direct_composition)?;
+                    // SAFETY: `recovered` outlives the synchronous message.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_GPUI_GPU_DEVICE_LOST,
+                            Some(WPARAM(inner.resources.validation_number)),
+                            Some(LPARAM(&raw const recovered as isize)),
+                        )
+                    };
+                    anyhow::ensure!(events.borrow().is_empty(), "reported during the message");
+                    cx.foreground_executor().spawn(async {}).await;
+                    anyhow::ensure!(events.take() == [None]);
+                    window.update(cx, |_, window, _| {
+                        anyhow::ensure!(window.color_mode() == color_mode);
+                        Ok(())
+                    })??;
+                    present()?;
+                    window.update(cx, |_, window, _| window.remove_window())?;
+                }
+                Ok(())
+            },
+        )?
+    }
+
     #[test]
     fn destruction_during_creation_does_not_register_a_dead_window() -> anyhow::Result<()> {
         use crate::graphics::WindowGraphics;
-        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions, WindowParams};
+        use gpui::{
+            AppContext, Empty, WindowBounds, WindowColorMode, WindowKind, WindowOptions,
+            WindowParams,
+        };
         use std::rc::Rc;
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
@@ -3498,6 +3715,7 @@ mod tests {
                     display_id: None,
                     app_id: None,
                     window_min_size: None,
+                    color_mode: WindowColorMode::Sdr,
                 };
                 let window = resources.create_window(
                     first_window.handle,

@@ -6,7 +6,11 @@ cbuffer GlobalParams: register(b0) {
     uint is_bgr;
     float depth_scale;
     float text_stroke_firmness;
-    uint global_pad;
+    // SDR white in scRGB units. Only used when `is_hdr_target` is set.
+    float sdr_white_scale;
+    // Whether the render target stores linear scRGB rather than encoded sRGB.
+    uint is_hdr_target;
+    uint3 global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -168,6 +172,27 @@ float3 linear_to_srgb(float3 color) {
 // Convert sRGB to linear RGB
 float3 srgb_to_linear(float3 color) {
     return pow(color, float3(2.2, 2.2, 2.2));
+}
+
+// The IEC 61966-2-1 transfer functions, for colors that have to match exactly.
+float3 srgb_to_linear_exact(float3 c) {
+    float3 low = c / 12.92;
+    float3 high = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(high, low, float3(c <= 0.04045));
+}
+
+float3 linear_to_srgb_exact(float3 c) {
+    float3 low = c * 12.92;
+    float3 high = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+    return lerp(high, low, float3(c <= 0.0031308));
+}
+
+// Converts an sRGB color with straight alpha to what the render target stores.
+float4 encode_ui_output(float4 c) {
+    if (is_hdr_target == 0u) {
+        return c;
+    }
+    return float4(srgb_to_linear_exact(saturate(c.rgb)) * sdr_white_scale, c.a);
 }
 
 /// Hsla to sRGB conversion.
@@ -400,7 +425,8 @@ float4 lerp_premultiplied(float4 a, float4 b, float u) {
 }
 
 float4 dither_gradient(float4 color, float2 position) {
-    if (color.a <= 0.0) {
+    // Floating point targets have no 8-bit banding to hide.
+    if (color.a <= 0.0 || is_hdr_target != 0u) {
         return color;
     }
     float dither = dither_offset(position);
@@ -641,7 +667,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     return output;
 }
 
-float4 quad_fragment(QuadFragmentInput input): SV_Target {
+float4 quad_color(QuadFragmentInput input) {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return input.background.color0;
     }
@@ -921,6 +947,10 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     return color * float4(1.0, 1.0, 1.0, saturate(antialias_threshold - outer_sdf) * clip_alpha);
 }
 
+float4 quad_fragment(QuadFragmentInput input): SV_Target {
+    return encode_ui_output(quad_color(input));
+}
+
 /*
 **
 **              Opaque quads
@@ -952,8 +982,12 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
     return output;
 }
 
-float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
+float4 opaque_quad_color(OpaqueQuadFragmentInput input) {
     return input.color;
+}
+
+float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
+    return encode_ui_output(opaque_quad_color(input));
 }
 
 /*
@@ -1067,7 +1101,7 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     return output;
 }
 
-float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
+float4 shadow_color(ShadowFragmentInput input) {
     Shadow shadow = shadows[input.shadow_id];
 
     float alpha;
@@ -1089,6 +1123,10 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
 
     alpha *= rounded_clip_alpha(input.position.xy, shadow.rounded_clip);
     return input.color * float4(1., 1., 1., alpha);
+}
+
+float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
+    return encode_ui_output(shadow_color(input));
 }
 
 /*
@@ -1228,7 +1266,7 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 
     }
 }
 
-float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
+float4 path_tile_color(PathTileFragmentInput input) {
     float2 center = floor(input.position.xy) + 0.5;
     float clip_alpha = rounded_clip_alpha(input.position.xy, input.rounded_clip);
     if (input.background.tag == 0u
@@ -1269,6 +1307,10 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     float4 color =
         background_color(input.background, paint.color, paint.bounds, input.position.xy);
     return float4(color.rgb, color.a * coverage * clip_alpha);
+}
+
+float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
+    return encode_ui_output(path_tile_color(input));
 }
 
 /*
@@ -1313,7 +1355,7 @@ UnderlineFragmentInput underline_vertex(uint vertex_id: SV_VertexID, uint instan
     return output;
 }
 
-float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
+float4 underline_color(UnderlineFragmentInput input) {
     const float WAVE_FREQUENCY = 2.0;
     const float WAVE_HEIGHT_RATIO = 0.8;
 
@@ -1342,6 +1384,10 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float alpha = saturate(
         0.5 - max(-distance_from_bottom_border, distance_from_top_border));
     return input.color * float4(1., 1., 1., alpha * clip_alpha);
+}
+
+float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
+    return encode_ui_output(underline_color(input));
 }
 
 /*
@@ -1455,7 +1501,7 @@ float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float e
     return apply_alpha_correction3(contrasted, color, gamma_ratios);
 }
 
-float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
+float4 monochrome_sprite_color(MonochromeSpriteFragmentInput input) {
     // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
     float2 tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
@@ -1463,6 +1509,10 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, input.stroke_floor, gamma_ratios);
     float clip_alpha = rounded_clip_alpha(input.position.xy, input.rounded_clip);
     return float4(input.color.rgb, input.color.a * alpha_corrected * clip_alpha);
+}
+
+float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
+    return encode_ui_output(monochrome_sprite_color(input));
 }
 
 MonochromeSpriteFragmentInput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1481,7 +1531,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     float clip_alpha = rounded_clip_alpha(input.position.xy, input.rounded_clip);
 
     SubpixelSpriteFragmentOutput output;
-    output.foreground = float4(input.color.rgb, 1.0f);
+    output.foreground = encode_ui_output(float4(input.color.rgb, 1.0f));
     output.alpha = float4(input.color.a * alpha_corrected * clip_alpha, 1.0f);
     return output;
 }
@@ -1533,7 +1583,7 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     return output;
 }
 
-float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+float4 polychrome_sprite_color(PolychromeSpriteFragmentInput input) {
     // An image drawn bigger than it is samples past its outermost texel centers.
     float2 tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
@@ -1550,4 +1600,114 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float clip_alpha = rounded_clip_alpha(input.position.xy, sprite.rounded_clip);
     color.a *= input.opacity * saturate(0.5 - distance) * clip_alpha;
     return color;
+}
+
+float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+    return encode_ui_output(polychrome_sprite_color(input));
+}
+
+/*
+**
+**              Surfaces
+**
+*/
+
+static const uint SURFACE_SRGB = 0u;
+static const uint SURFACE_LINEAR_SCRGB = 1u;
+static const uint SURFACE_PQ_REC2020 = 2u;
+
+static const uint SURFACE_OPAQUE = 0u;
+
+static const float SCRGB_WHITE_NITS = 80.0;
+
+struct SurfaceInstance {
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    uint rounded_clip;
+    uint color_space;
+    uint alpha_mode;
+    float opacity;
+};
+
+struct SurfaceFragmentInput {
+    nointerpolation uint surface_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float2 uv: POSITION;
+};
+
+StructuredBuffer<SurfaceInstance> surfaces: register(t1);
+
+// The SMPTE ST 2084 transfer function, from an encoded value to nits.
+float3 pq_to_nits(float3 encoded) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(saturate(encoded), 1.0 / m2);
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+float3 rec2020_to_rec709(float3 c) {
+    return float3(
+        dot(c, float3(1.660491, -0.587641, -0.072850)),
+        dot(c, float3(-0.124550, 1.132900, -0.008349)),
+        dot(c, float3(-0.018151, -0.100579, 1.118730)));
+}
+
+// Fits unbounded linear light into an sRGB render target.
+float3 tonemap_to_srgb(float3 c) {
+    c = max(c, 0.0);
+    return linear_to_srgb_exact(c / (1.0 + c));
+}
+
+// Converts a surface's color with straight alpha to what the render target stores.
+float3 encode_surface_output(float3 c, uint color_space) {
+    if (color_space == SURFACE_SRGB) {
+        return encode_ui_output(float4(c, 1.0)).rgb;
+    }
+    float3 scrgb = color_space == SURFACE_PQ_REC2020
+        ? rec2020_to_rec709(pq_to_nits(c)) / SCRGB_WHITE_NITS
+        : c;
+    return is_hdr_target != 0u ? scrgb : tonemap_to_srgb(scrgb);
+}
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    SurfaceInstance surface = surfaces[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, surface.bounds, surface.content_mask);
+
+    SurfaceFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.uv = vertex.unit_vertex;
+    output.surface_id = surface_id;
+    return output;
+}
+
+// Returns premultiplied alpha, unlike the other fragment shaders.
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    SurfaceInstance surface = surfaces[input.surface_id];
+    float4 color = t_sprite.Sample(s_sprite, input.uv);
+
+    bool identity_transfer = (surface.color_space == SURFACE_SRGB && is_hdr_target == 0u)
+        || (surface.color_space == SURFACE_LINEAR_SCRGB && is_hdr_target != 0u);
+    if (surface.alpha_mode == SURFACE_OPAQUE) {
+        color = float4(encode_surface_output(color.rgb, surface.color_space), 1.0);
+    } else if (identity_transfer) {
+        // Already premultiplied in the target color space (preserves additive HDR pixels too).
+    } else if (color.a > 1e-6) {
+        float3 straight = color.rgb / color.a;
+        color.rgb = encode_surface_output(straight, surface.color_space) * color.a;
+    } else {
+        color = float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float edge_alpha = 1.0;
+    if (has_rounded_corners(surface.corner_radii)) {
+        edge_alpha = saturate(0.5 - quad_sdf(input.position.xy, surface.bounds, surface.corner_radii));
+    }
+    float clip_alpha = rounded_clip_alpha(input.position.xy, surface.rounded_clip);
+    return color * (edge_alpha * clip_alpha * surface.opacity);
 }

@@ -4,8 +4,9 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, LinearColorStop, PaintSurface, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, LinearColorStop, PaintSurface,
+    PaintSurfaceContent, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -1297,7 +1298,12 @@ impl MetalRenderer {
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            let image_buffer = match &surface.content {
+                PaintSurfaceContent::ImageBuffer(image_buffer) => image_buffer,
+                // Only windows that support shared GPU surfaces hand out handles, and none
+                // drawn by Metal do.
+                PaintSurfaceContent::Gpu(_) => continue,
+            };
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1970,7 +1976,10 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            corner_radii: Default::default(),
+            rounded_clip: 0,
+            opacity: 1.0,
+            content: PaintSurfaceContent::ImageBuffer(image_buffer.clone()),
         });
         drop(image_buffer);
         scene.finish();

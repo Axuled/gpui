@@ -314,6 +314,15 @@ impl WindowsPlatform {
         self.inner.windows.get(hwnd)
     }
 
+    /// Makes windows that open from now on draw with `graphics`, instead of not at all.
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn set_graphics_for_test(&self, graphics: GraphicsSession) {
+        self.inner
+            .state
+            .graphics
+            .replace(Some(WindowGraphics::D3D11(graphics)));
+    }
+
     #[cfg(test)]
     pub(crate) fn install_vsync_for_test(&self) -> Arc<VsyncWorker> {
         let worker = Arc::new(VsyncWorker::default());

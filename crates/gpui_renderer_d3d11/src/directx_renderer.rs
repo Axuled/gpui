@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, LinearColorStop, MonochromeSprite, PaintSurface,
-    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, RoundedClip, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    AtlasTextureId, DevicePixels, GpuSpecs, GpuSurfaceDesc, GpuSurfaceFrame, GpuSurfaceHandle,
+    HdrDisplayInfo, LinearColorStop, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
+    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, RoundedClip, Scene,
+    Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, WindowColorMode,
     quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
@@ -54,7 +55,7 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -68,10 +69,11 @@ use windows::{
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
-use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use crate::directx_devices::{DirectXDevices, adapter_luid, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::external_surface::{ExternalSurfaces, SurfaceInstance};
+use crate::hdr::{clear_color, create_swap_chain_with_fallback, render_target_format};
 
-const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Where a renderer's frames go.
@@ -111,6 +113,11 @@ pub struct D3D11Renderer {
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
+    /// The mode to ask for whenever a swap chain is created. The one in use is in `resources`.
+    requested_color_mode: WindowColorMode,
+    hdr_display: HdrDisplayInfo,
+    external_surfaces: ExternalSurfaces,
+
     width: u32,
     height: u32,
 
@@ -140,6 +147,8 @@ struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
     swap_chain: Option<IDXGISwapChain1>,
+    /// SDR if HDR was requested but couldn't be presented.
+    color_mode: WindowColorMode,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: Option<ID3D11Texture2D>,
@@ -163,6 +172,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: PipelineState<SurfaceInstance>,
 }
 
 struct DirectXGlobalElements {
@@ -250,6 +260,8 @@ impl D3D11Renderer {
         disable_direct_composition: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
+        color_mode: WindowColorMode,
+        hdr_display: HdrDisplayInfo,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -262,6 +274,8 @@ impl D3D11Renderer {
             directx_devices,
             font_rendering_params,
             invalidate_devices,
+            color_mode,
+            hdr_display,
         )
     }
 
@@ -270,12 +284,16 @@ impl D3D11Renderer {
     pub(crate) fn new_offscreen(
         directx_devices: &DirectXDevices,
         font_rendering_params: FontRenderingParams,
+        color_mode: WindowColorMode,
+        hdr_display: HdrDisplayInfo,
     ) -> Result<Self> {
         Self::with_target(
             RenderTargetKind::Offscreen,
             directx_devices,
             font_rendering_params,
             Arc::new(AtomicBool::new(false)),
+            color_mode,
+            hdr_display,
         )
     }
 
@@ -284,14 +302,16 @@ impl D3D11Renderer {
         directx_devices: &DirectXDevices,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
+        requested_color_mode: WindowColorMode,
+        hdr_display: HdrDisplayInfo,
     ) -> Result<Self> {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
         let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
-        let resources =
-            DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
+        let resources = DirectXResources::new(&devices, 1, 1, target, requested_color_mode)
+            .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
@@ -308,6 +328,9 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            requested_color_mode,
+            hdr_display,
+            external_surfaces: ExternalSurfaces::default(),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -328,10 +351,82 @@ impl D3D11Renderer {
             .device_context
     }
 
+    /// The color mode frames are drawn in, which is SDR if HDR couldn't be presented.
+    pub fn color_mode(&self) -> WindowColorMode {
+        self.resources
+            .as_ref()
+            .map_or(WindowColorMode::Sdr, |resources| resources.color_mode)
+    }
+
+    /// Sets the display that later frames are drawn for.
+    pub fn set_hdr_display_info(&mut self, hdr_display: HdrDisplayInfo) {
+        self.hdr_display = hdr_display;
+    }
+
+    /// Identifies the adapter that draws, in the layout of Vulkan's `deviceLUID`.
+    pub fn adapter_luid(&self) -> Option<[u8; 8]> {
+        adapter_luid(&self.devices.as_ref()?.adapter)
+    }
+
+    /// Opens a surface's shared textures and fences on this renderer's device.
+    pub fn register_gpu_surface(&mut self, desc: &GpuSurfaceDesc) -> Result<GpuSurfaceHandle> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.external_surfaces
+            .register(&devices.device, &devices.device_context, desc)
+    }
+
+    /// Replaces a surface's textures and fences, and returns the handle to use from now on.
+    pub fn update_gpu_surface(
+        &mut self,
+        handle: GpuSurfaceHandle,
+        desc: &GpuSurfaceDesc,
+    ) -> Result<GpuSurfaceHandle> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let updated = self.external_surfaces.update(
+            &devices.device,
+            &devices.device_context,
+            handle,
+            desc,
+        )?;
+        self.flush();
+        Ok(updated)
+    }
+
+    /// Chooses what later draws of a surface show.
+    pub fn present_gpu_surface(
+        &mut self,
+        handle: GpuSurfaceHandle,
+        frame: GpuSurfaceFrame,
+    ) -> Result<()> {
+        self.external_surfaces.present(handle, frame)
+    }
+
+    /// Closes a surface's textures and fences. Does nothing if the handle is stale.
+    pub fn unregister_gpu_surface(&mut self, handle: GpuSurfaceHandle) {
+        if self.external_surfaces.unregister(handle) {
+            // Direct3D keeps released textures alive until the next flush, which may never
+            // come if the window stops drawing.
+            self.flush();
+        }
+    }
+
+    /// What SDR white is in the render target's units.
+    fn sdr_white_scale(&self) -> f32 {
+        match self.color_mode() {
+            WindowColorMode::Sdr => 1.0,
+            WindowColorMode::HdrScRgb => self.hdr_display.sdr_white_scale(),
+        }
+    }
+
+    fn clear_color(&self, background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
+        let is_hdr = self.color_mode() == WindowColorMode::HdrScRgb;
+        clear_color(background_appearance, is_hdr, self.sdr_white_scale())
+    }
+
     /// Submits recorded commands to the GPU without waiting for them.
-    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn flush(&self) {
         if let Some(devices) = &self.devices {
+            // SAFETY: the context is alive, and flushing it has no other requirements.
             unsafe { devices.device_context.Flush() };
         }
     }
@@ -349,12 +444,18 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn external_surfaces(&self) -> &ExternalSurfaces {
+        &self.external_surfaces
+    }
+
     fn pre_draw(
         &mut self,
         clear_color: &[f32; 4],
         depth_scale: f32,
         text_stroke_firmness: f32,
     ) -> Result<()> {
+        let sdr_white_scale = self.sdr_white_scale();
         {
             let devices = self.devices.as_ref().expect("devices missing");
             let resources = self.resources.as_mut().expect("resources missing");
@@ -388,7 +489,9 @@ impl D3D11Renderer {
                 is_bgr: is_bgr as u32,
                 depth_scale,
                 text_stroke_firmness,
-                _pad: 0,
+                sdr_white_scale,
+                is_hdr_target: (resources.color_mode == WindowColorMode::HdrScRgb) as u32,
+                _pad: [0; 3],
             }],
         )?;
         unsafe {
@@ -463,6 +566,7 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.external_surfaces.handle_device_lost();
         self.resources.take();
         self.direct_composition.take();
         self.devices.take();
@@ -477,8 +581,14 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Recreating DirectX devices")?;
-        let resources = DirectXResources::new(&devices, self.width, self.height, target)
-            .context("Creating DirectX resources")?;
+        let resources = DirectXResources::new(
+            &devices,
+            self.width,
+            self.height,
+            target,
+            self.requested_color_mode,
+        )
+        .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
@@ -515,7 +625,7 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
-        self.render(scene, clear_color(background_appearance))?;
+        self.render(scene, self.clear_color(background_appearance))?;
         self.present()
     }
 
@@ -604,6 +714,7 @@ impl D3D11Renderer {
                 )
             })?;
         }
+        self.external_surfaces.signal_sampled();
         self.discard_depth_buffer();
         Ok(())
     }
@@ -626,16 +737,32 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
-        self.render(scene, clear_color(background_appearance))?;
+        self.render(scene, self.clear_color(background_appearance))?;
         self.read_render_target(background_appearance)
     }
 
-    /// Copies the render target into a CPU-readable texture and returns it as BGRA.
+    /// Reads the render target back as 8-bit sRGB in BGRA order. HDR frames look the way they
+    /// would on an SDR display.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn read_render_target(
         &self,
         background: WindowBackgroundAppearance,
     ) -> Result<gpui::BgraImage> {
+        let (width, height, mut pixels) = self.read_render_target_bytes()?;
+        if self.color_mode() == WindowColorMode::HdrScRgb {
+            pixels = crate::hdr::scrgb_to_bgra8(&pixels, self.sdr_white_scale());
+        }
+        if background == WindowBackgroundAppearance::Opaque {
+            gpui::BgraImage::from_bgra(width, height, pixels)
+        } else {
+            gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
+        }
+    }
+
+    /// Copies the render target into a CPU-readable texture, and returns its width, height and
+    /// tightly packed pixels in its own format.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn read_render_target_bytes(&self) -> Result<(u32, u32, Vec<u8>)> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
         let context = &devices.device_context;
@@ -670,7 +797,11 @@ impl D3D11Renderer {
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-        let row_bytes = (width as usize) * 4;
+        let pixel_bytes = match resources.color_mode {
+            WindowColorMode::Sdr => 4,
+            WindowColorMode::HdrScRgb => 8,
+        };
+        let row_bytes = (width as usize) * pixel_bytes;
         let mut pixels = vec![0u8; row_bytes * height as usize];
         // SAFETY: `Map` succeeded, so `pData` points at `RowPitch * height`
         // readable bytes for as long as the mapping is held, and `RowPitch >=
@@ -686,11 +817,7 @@ impl D3D11Renderer {
             }
             context.Unmap(&staging, 0);
         }
-        if background == WindowBackgroundAppearance::Opaque {
-            gpui::BgraImage::from_bgra(width, height, pixels)
-        } else {
-            gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
-        }
+        Ok((width, height, pixels))
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
@@ -759,7 +886,7 @@ impl D3D11Renderer {
                         BUFFER_COUNT as u32,
                         width,
                         height,
-                        RENDER_TARGET_FORMAT,
+                        render_target_format(resources.color_mode),
                         DXGI_SWAP_CHAIN_FLAG(0),
                     )
                     .context("Failed to resize swap chain")?;
@@ -1036,8 +1163,26 @@ impl D3D11Renderer {
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
+        let draws = self.external_surfaces.prepare_draws(surfaces);
+        if draws.instances.is_empty() {
             return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let pipeline = &mut self.pipelines.surfaces;
+        pipeline.update_buffer(&devices.device, &devices.device_context, &draws.instances)?;
+        for (index, view) in draws.views.iter().enumerate() {
+            // Unbinds the texture right after the draw, so its producer can write to it again.
+            pipeline.draw_range_with_texture(
+                &devices.device_context,
+                slice::from_ref(view),
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -1109,30 +1254,10 @@ impl DirectXResources {
         width: u32,
         height: u32,
         target: RenderTargetKind,
+        requested_color_mode: WindowColorMode,
     ) -> Result<Self> {
-        let swap_chain = match target {
-            RenderTargetKind::Window {
-                hwnd,
-                disable_direct_composition: true,
-            } => Some(create_swap_chain(
-                &devices.dxgi_factory,
-                &devices.device,
-                hwnd,
-                width,
-                height,
-            )?),
-            RenderTargetKind::Window {
-                disable_direct_composition: false,
-                ..
-            } => Some(create_swap_chain_for_composition(
-                &devices.dxgi_factory,
-                &devices.device,
-                width,
-                height,
-            )?),
-            #[cfg(any(test, feature = "headless-renderer"))]
-            RenderTargetKind::Offscreen => None,
-        };
+        let (swap_chain, color_mode) =
+            create_target_swap_chain(devices, width, height, target, requested_color_mode)?;
 
         let (
             render_target,
@@ -1140,10 +1265,11 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
+        ) = create_resources(devices, swap_chain.as_ref(), width, height, color_mode)?;
 
         Ok(Self {
             swap_chain,
+            color_mode,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture: Some(depth_stencil_texture),
@@ -1165,7 +1291,13 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
+        ) = create_resources(
+            devices,
+            self.swap_chain.as_ref(),
+            width,
+            height,
+            self.color_mode,
+        )?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = Some(depth_stencil_texture);
@@ -1230,6 +1362,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            4,
+            create_premultiplied_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1246,6 +1385,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1315,7 +1455,9 @@ struct GlobalParams {
     is_bgr: u32,
     depth_scale: f32,
     text_stroke_firmness: f32,
-    _pad: u32,
+    sdr_white_scale: f32,
+    is_hdr_target: u32,
+    _pad: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1584,12 +1726,43 @@ fn create_direct_composition(
     Ok(Some(composition))
 }
 
-/// The color a window's frame starts from before the scene is drawn.
-fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
-    match background_appearance {
-        WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-        _ => [0.0f32; 4],
-    }
+/// Creates the swap chain that `target` presents through, if any, and returns the color mode
+/// its frames have to be drawn in.
+fn create_target_swap_chain(
+    devices: &DirectXRendererDevices,
+    width: u32,
+    height: u32,
+    target: RenderTargetKind,
+    requested_color_mode: WindowColorMode,
+) -> Result<(Option<IDXGISwapChain1>, WindowColorMode)> {
+    let (hwnd, disable_direct_composition) = match target {
+        RenderTargetKind::Window {
+            hwnd,
+            disable_direct_composition,
+        } => (hwnd, disable_direct_composition),
+        #[cfg(any(test, feature = "headless-renderer"))]
+        RenderTargetKind::Offscreen => return Ok((None, requested_color_mode)),
+    };
+    let DirectXRendererDevices {
+        dxgi_factory,
+        device,
+        device_context,
+        ..
+    } = devices;
+    let (swap_chain, color_mode) = create_swap_chain_with_fallback(
+        requested_color_mode,
+        |format| {
+            if disable_direct_composition {
+                create_swap_chain(dxgi_factory, device, hwnd, width, height, format)
+            } else {
+                create_swap_chain_for_composition(dxgi_factory, device, width, height, format)
+            }
+        },
+        // Destroys the rejected swap chain, which would otherwise keep the window occupied.
+        // SAFETY: the context is alive, and flushing it has no other requirements.
+        || unsafe { device_context.Flush() },
+    )?;
+    Ok((Some(swap_chain), color_mode))
 }
 
 #[inline]
@@ -1602,11 +1775,12 @@ fn create_swap_chain_for_composition(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         Stereo: false.into(),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
@@ -1629,13 +1803,14 @@ fn create_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<IDXGISwapChain1> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         Stereo: false.into(),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
@@ -1660,6 +1835,7 @@ fn create_resources(
     swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
+    color_mode: WindowColorMode,
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
@@ -1668,7 +1844,7 @@ fn create_resources(
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
+        create_render_target_and_its_view(swap_chain, &devices.device, width, height, color_mode)?;
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
@@ -1687,6 +1863,7 @@ fn create_render_target_and_its_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    color_mode: WindowColorMode,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
     let render_target: ID3D11Texture2D = match swap_chain {
         Some(swap_chain) => unsafe { swap_chain.GetBuffer(0) }?,
@@ -1696,7 +1873,7 @@ fn create_render_target_and_its_view(
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: RENDER_TARGET_FORMAT,
+                Format: render_target_format(color_mode),
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -1798,6 +1975,23 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
         device.CreateBlendState(&desc, Some(&mut state))?;
         Ok(state.unwrap())
     }
+}
+
+/// Blends colors that were already multiplied by their alpha.
+fn create_premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let mut state = None;
+    // SAFETY: the description is valid and `state` is a writable output slot.
+    unsafe { device.CreateBlendState(&desc, Some(&mut state)) }?;
+    state.context("creating the premultiplied blend state")
 }
 
 #[inline]
@@ -2011,6 +2205,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2055,6 +2250,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::Surface, ShaderStage::Vertex) => compiled_shader!("surface_vs"),
+            (ShaderModule::Surface, ShaderStage::Fragment) => compiled_shader!("surface_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

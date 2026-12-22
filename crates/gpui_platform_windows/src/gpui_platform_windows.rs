@@ -8,6 +8,7 @@ mod direct_write;
 mod dispatcher;
 mod display;
 mod graphics;
+mod hdr;
 mod keyboard;
 mod messages;
 mod platform;

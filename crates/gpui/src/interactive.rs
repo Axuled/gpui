@@ -819,6 +819,49 @@ impl Deref for MouseExitEvent {
     }
 }
 
+/// Unaccelerated relative mouse movement delivered while pointer lock is active.
+///
+/// The pointer doesn't move while it is locked, so these events change neither
+/// [`crate::Window::mouse_position`] nor what is hovered.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MouseDeltaEvent {
+    /// Raw horizontal and vertical mouse delta in physical device counts (positive right/down).
+    pub delta: Point<f32>,
+    /// Keyboard modifiers held when the delta arrived.
+    pub modifiers: Modifiers,
+}
+
+impl Sealed for MouseDeltaEvent {}
+impl InputEvent for MouseDeltaEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::MouseDelta(self)
+    }
+}
+impl MouseEvent for MouseDeltaEvent {}
+
+/// Configuration for [`crate::Window::request_pointer_lock`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerLockOptions {
+    /// When `true` (default), pressing Escape automatically releases pointer lock
+    /// and consumes that Escape key press so overlays are not unintentionally dismissed.
+    pub release_on_escape: bool,
+    /// Optional window-local bounds (in logical pixels) to confine the hidden cursor to.
+    /// When `None`, the cursor is confined to the center of the window's client area.
+    ///
+    /// Clicks and scrolls still land where the hidden cursor is, so pass the bounds of the
+    /// element that should receive them.
+    pub confine_bounds: Option<Bounds<Pixels>>,
+}
+
+impl Default for PointerLockOptions {
+    fn default() -> Self {
+        Self {
+            release_on_escape: true,
+            confine_bounds: None,
+        }
+    }
+}
+
 /// A collection of paths from the platform, such as from a file drop.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct ExternalPaths(pub SmallVec<[PathBuf; 2]>);
@@ -926,6 +969,8 @@ pub enum PlatformInput {
     MousePressure(MousePressureEvent),
     /// The mouse was moved.
     MouseMove(MouseMoveEvent),
+    /// The mouse moved while the pointer was locked.
+    MouseDelta(MouseDeltaEvent),
     /// The mouse exited the window.
     MouseExited(MouseExitEvent),
     /// A mouse wheel or trackpad scrolled. Touch pans reach the window as
@@ -954,6 +999,7 @@ impl PlatformInput {
             PlatformInput::MouseDown(event) => Some(event),
             PlatformInput::MouseUp(event) => Some(event),
             PlatformInput::MouseMove(event) => Some(event),
+            PlatformInput::MouseDelta(event) => Some(event),
             PlatformInput::MousePressure(event) => Some(event),
             PlatformInput::MouseExited(event) => Some(event),
             PlatformInput::Scroll(event) => Some(event),
@@ -974,6 +1020,7 @@ impl PlatformInput {
             PlatformInput::MouseDown(_) => None,
             PlatformInput::MouseUp(_) => None,
             PlatformInput::MouseMove(_) => None,
+            PlatformInput::MouseDelta(_) => None,
             PlatformInput::MousePressure(_) => None,
             PlatformInput::MouseExited(_) => None,
             PlatformInput::Scroll(_) => None,
@@ -997,6 +1044,7 @@ impl PlatformInput {
             PlatformInput::MouseUp(_) => "mouse_up",
             PlatformInput::MousePressure(_) => "mouse_pressure",
             PlatformInput::MouseMove(_) => "mouse_move",
+            PlatformInput::MouseDelta(_) => "mouse_delta",
             PlatformInput::MouseExited(_) => "mouse_exited",
             PlatformInput::Scroll(_) => "scroll",
             PlatformInput::Pinch(_) => "pinch",
@@ -1019,6 +1067,7 @@ impl PlatformInput {
             | PlatformInput::MouseUp(_)
             | PlatformInput::MousePressure(_)
             | PlatformInput::MouseMove(_)
+            | PlatformInput::MouseDelta(_)
             | PlatformInput::MouseExited(_)
             | PlatformInput::Scroll(_)
             | PlatformInput::Pinch(_)

@@ -60,9 +60,11 @@ use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    GpuSpecs, GpuSurfaceDesc, GpuSurfaceFrame, GpuSurfaceHandle, HdrDisplayInfo, Hsla, Image,
+    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point,
+    PointerLockOptions, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
+    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, WindowColorMode, point, px,
+    size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1463,6 +1465,63 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+
+    /// How this window is actually presented, which can differ from what was asked for.
+    fn color_mode(&self) -> WindowColorMode {
+        WindowColorMode::Sdr
+    }
+    /// The HDR state of the display this window is on, whatever the window's own color mode.
+    fn hdr_display_info(&self) -> HdrDisplayInfo {
+        HdrDisplayInfo::default()
+    }
+    /// Registers the callback invoked when [`Self::hdr_display_info`] changes. It runs on the
+    /// main thread outside of any window update.
+    fn on_hdr_display_change(&self, _callback: Box<dyn FnMut(HdrDisplayInfo)>) {}
+    /// The LUID of the adapter that draws this window, laid out like Vulkan's `deviceLUID`.
+    fn gpu_adapter_luid(&self) -> Option<[u8; 8]> {
+        None
+    }
+    /// Opens textures shared by another GPU API so scenes can draw them. Implementations
+    /// validate `desc` with [`GpuSurfaceDesc::validate`].
+    fn register_gpu_surface(&self, _desc: GpuSurfaceDesc) -> Result<GpuSurfaceHandle> {
+        anyhow::bail!("GPU surfaces are not supported on this platform")
+    }
+    /// Replaces a registered surface's textures, for example to resize it.
+    fn update_gpu_surface(
+        &self,
+        _handle: GpuSurfaceHandle,
+        _desc: GpuSurfaceDesc,
+    ) -> Result<GpuSurfaceHandle> {
+        anyhow::bail!("GPU surfaces are not supported on this platform")
+    }
+    /// Makes `frame` the one that later draws of the surface show.
+    fn present_gpu_surface(
+        &self,
+        _handle: GpuSurfaceHandle,
+        _frame: GpuSurfaceFrame,
+    ) -> Result<()> {
+        anyhow::bail!("GPU surfaces are not supported on this platform")
+    }
+    /// Releases a registered surface. Does nothing for a stale handle.
+    fn unregister_gpu_surface(&self, _handle: GpuSurfaceHandle) {}
+    /// Registers the callback invoked after this window recovered from losing its GPU device,
+    /// which drops every registered surface. It runs on the main thread outside of any window
+    /// update.
+    fn on_gpu_device_lost(&self, _callback: Box<dyn FnMut()>) {}
+
+    /// Hides and confines the cursor and starts sending [`PlatformInput::MouseDelta`], or updates
+    /// the options of a lock this window already holds. Returns whether the pointer is locked.
+    fn request_pointer_lock(&self, _options: PointerLockOptions) -> bool {
+        false
+    }
+    /// Gives the cursor back. Does nothing if the pointer isn't locked.
+    fn release_pointer_lock(&self) {}
+    fn is_pointer_locked(&self) -> bool {
+        false
+    }
+    /// Registers the callback invoked when [`Self::is_pointer_locked`] changes. Unlike most
+    /// callbacks it can run during a window update, which may be what changed the lock.
+    fn on_pointer_lock_change(&self, _callback: Box<dyn FnMut(bool)>) {}
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {
@@ -3223,6 +3282,10 @@ pub struct WindowOptions {
 
     /// Whether to render the window using the Display P3 color space on macOS.
     pub use_display_p3: bool,
+
+    /// Whether to present the window in HDR (Windows only). Windows that can't be presented in
+    /// HDR open in SDR, which [`Window::color_mode`] reports.
+    pub color_mode: WindowColorMode,
 }
 
 /// The variables that can be configured when creating a new window
@@ -3287,6 +3350,9 @@ pub struct WindowParams {
     pub app_id: Option<String>,
 
     pub window_min_size: Option<Size<Pixels>>,
+
+    /// Whether to present the window in HDR (Windows only)
+    pub color_mode: WindowColorMode,
 
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
@@ -3361,6 +3427,7 @@ impl Default for WindowOptions {
             window_decorations: None,
             tabbing_identifier: None,
             use_display_p3: false,
+            color_mode: WindowColorMode::default(),
         }
     }
 }

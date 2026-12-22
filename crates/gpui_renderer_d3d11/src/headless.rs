@@ -1,7 +1,10 @@
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
-use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
+use gpui::{
+    DevicePixels, GpuSurfaceDesc, GpuSurfaceFrame, GpuSurfaceHandle, HdrDisplayInfo, PlatformAtlas,
+    Scene, Size, WindowColorMode,
+};
 use windows::Win32::Graphics::Direct3D11::D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 
 use crate::FontRenderingParams;
@@ -23,14 +26,60 @@ impl D3D11HeadlessRenderer {
     /// Creates a renderer on the first adapter that supports GPUI's feature level.
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {
+        Self::with_color_mode(WindowColorMode::Sdr, HdrDisplayInfo::default())
+    }
+
+    /// Creates a renderer that draws like a window with `color_mode` on `hdr_display`.
+    pub fn with_color_mode(
+        color_mode: WindowColorMode,
+        hdr_display: HdrDisplayInfo,
+    ) -> Result<Self> {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
-        let renderer = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())
-            .context("Creating headless DirectX renderer")?;
+        let renderer = D3D11Renderer::new_offscreen(
+            &devices,
+            headless_font_rendering_params(),
+            color_mode,
+            hdr_display,
+        )
+        .context("Creating headless DirectX renderer")?;
         Ok(Self {
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler: profiler::GpuFrameProfiler::new(renderer.device_context().clone()),
             renderer,
         })
+    }
+
+    /// Identifies the adapter that draws, in the layout of Vulkan's `deviceLUID`.
+    pub fn adapter_luid(&self) -> Option<[u8; 8]> {
+        self.renderer.adapter_luid()
+    }
+
+    /// See [`gpui::Window::register_gpu_surface`].
+    pub fn register_gpu_surface(&mut self, desc: &GpuSurfaceDesc) -> Result<GpuSurfaceHandle> {
+        self.renderer.register_gpu_surface(desc)
+    }
+
+    /// See [`gpui::Window::update_gpu_surface`].
+    pub fn update_gpu_surface(
+        &mut self,
+        handle: GpuSurfaceHandle,
+        desc: &GpuSurfaceDesc,
+    ) -> Result<GpuSurfaceHandle> {
+        self.renderer.update_gpu_surface(handle, desc)
+    }
+
+    /// See [`gpui::Window::present_gpu_surface`].
+    pub fn present_gpu_surface(
+        &mut self,
+        handle: GpuSurfaceHandle,
+        frame: GpuSurfaceFrame,
+    ) -> Result<()> {
+        self.renderer.present_gpu_surface(handle, frame)
+    }
+
+    /// See [`gpui::Window::unregister_gpu_surface`].
+    pub fn unregister_gpu_surface(&mut self, handle: GpuSurfaceHandle) {
+        self.renderer.unregister_gpu_surface(handle);
     }
 
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
@@ -44,6 +93,11 @@ impl D3D11HeadlessRenderer {
         self.renderer.try_resize(size)?;
         self.renderer.render(scene, CLEAR_COLOR)?;
         self.renderer.check_device()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renderer(&mut self) -> &mut D3D11Renderer {
+        &mut self.renderer
     }
 
     #[cfg(test)]
@@ -90,7 +144,8 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        true
+        // Subpixel coverage only blends correctly with sRGB-encoded colors.
+        self.renderer.color_mode() == WindowColorMode::Sdr
     }
 
     #[cfg(feature = "bench-support")]
@@ -310,7 +365,11 @@ mod profiler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::PlatformHeadlessRenderer;
+    use gpui::{
+        AtlasKey, AtlasTile, Bounds, ContentMask, Corners, MonochromeSprite, PaintedPath,
+        PathBuilder, PlatformHeadlessRenderer, Point, PolychromeSprite, RenderImageParams,
+        RenderSvgParams, ScaledPixels, Shadow, TransformationMatrix, Underline, px,
+    };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::core::{GUID, IUnknown, Interface};
 
@@ -321,8 +380,17 @@ mod tests {
         }
     }
 
+    fn sdr_renderer(devices: &DirectXDevices) -> Result<D3D11Renderer> {
+        D3D11Renderer::new_offscreen(
+            devices,
+            headless_font_rendering_params(),
+            WindowColorMode::Sdr,
+            HdrDisplayInfo::default(),
+        )
+    }
+
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
-        use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
+        use gpui::{BorderStyle, Edges, Quad};
 
         let bounds = Bounds {
             origin: Point {
@@ -348,12 +416,185 @@ mod tests {
         }
     }
 
+    /// Adds a 16 pixel wide tile filled with `pixel` to the renderer's atlas.
+    fn insert_tile(
+        renderer: &D3D11HeadlessRenderer,
+        key: AtlasKey,
+        pixel: &[u8],
+    ) -> Result<AtlasTile> {
+        let bytes = pixel.repeat(16 * 16);
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((device_size(16, 16), bytes.as_slice().into())))
+            })?
+            .context("the tile wasn't added to the atlas")
+    }
+
+    /// Draws one primitive of each kind in the same color, side by side in 16 pixel wide cells.
+    fn insert_every_primitive(
+        renderer: &D3D11HeadlessRenderer,
+        scene: &mut Scene,
+        color: gpui::Rgba,
+    ) -> Result<usize> {
+        let cell = |index: usize| Bounds {
+            origin: Point::new(ScaledPixels(index as f32 * 16.0), ScaledPixels(0.0)),
+            size: Size::new(ScaledPixels(16.0), ScaledPixels(16.0)),
+        };
+        let masked = |index| {
+            (
+                cell(index),
+                ContentMask {
+                    bounds: cell(index),
+                },
+            )
+        };
+        let [red, green, blue] = [color.r, color.g, color.b].map(|value| (value * 255.0) as u8);
+        let color = gpui::Hsla::from(color);
+
+        // Opaque quads are drawn by another shader than translucent or rounded ones.
+        scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 16.0, color));
+        let mut rounded = solid_quad(16.0, 0.0, 16.0, 16.0, color);
+        rounded.corner_radii = Corners::all(ScaledPixels(4.0));
+        scene.insert_primitive(rounded);
+
+        let (bounds, content_mask) = masked(2);
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.0),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask,
+            color,
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            rounded_clip: 0,
+        });
+
+        let mut path = PathBuilder::fill();
+        path.move_to(gpui::point(px(48.0), px(0.0)));
+        for (x, y) in [(64.0, 0.0), (64.0, 16.0), (48.0, 16.0)] {
+            path.line_to(gpui::point(px(x), px(y)));
+        }
+        let content_mask = ContentMask {
+            bounds: Bounds::new(
+                gpui::point(px(48.0), px(0.0)),
+                gpui::size(px(16.0), px(16.0)),
+            ),
+        };
+        scene.insert_primitive(PaintedPath::new(
+            path.build()?,
+            1.0,
+            content_mask,
+            color.into(),
+        ));
+
+        let (bounds, content_mask) = masked(4);
+        scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(16.0),
+            bounds,
+            content_mask,
+            color,
+            thickness: ScaledPixels(16.0),
+            wavy: false.into(),
+            rounded_clip: 0,
+            pad: 0,
+        });
+
+        let (bounds, content_mask) = masked(5);
+        let icon = AtlasKey::Svg(RenderSvgParams {
+            path: "icon".into(),
+            size: device_size(16, 16),
+        });
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: insert_tile(renderer, icon, &[255])?,
+            bounds,
+            content_mask,
+            color,
+            transformation: TransformationMatrix::unit(),
+            rounded_clip: 0,
+            is_text: 0,
+        });
+
+        let (bounds, content_mask) = masked(6);
+        let image = AtlasKey::Image(RenderImageParams {
+            image_id: gpui::ImageId(1),
+            frame_index: 0,
+        });
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            rounded_clip: 0,
+            tile: insert_tile(renderer, image, &[blue, green, red, 255])?,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask,
+            corner_radii: Corners::default(),
+        });
+        Ok(7)
+    }
+
+    #[test]
+    fn every_primitive_is_scaled_to_the_displays_sdr_white() -> Result<()> {
+        let color = gpui::rgb(0x4080ff);
+        for (display, scale) in [(200.0, 2.5), (400.0, 5.0)] {
+            let mut renderer = D3D11HeadlessRenderer::with_color_mode(
+                WindowColorMode::HdrScRgb,
+                HdrDisplayInfo::default(),
+            )?;
+            assert!(!renderer.is_subpixel_rendering_supported());
+            // The window moved to another display since the renderer was created.
+            renderer.renderer.set_hdr_display_info(HdrDisplayInfo {
+                is_hdr: true,
+                sdr_white_nits: display,
+                max_luminance_nits: 1000.0,
+            });
+            let mut scene = Scene::default();
+            let count = insert_every_primitive(&renderer, &mut scene, color)?;
+            scene.finish();
+            let size = device_size(count as i32 * 16, 16);
+
+            renderer.render_scene(&scene, size)?;
+            let (width, _, bytes) = renderer.renderer.read_render_target_bytes()?;
+            let pixels: Vec<_> = crate::hdr::scrgb_pixels(&bytes).collect();
+            // 0x40 and 0x80 in linear light, by the exact sRGB transfer function.
+            let expected = [0.0513 * scale, 0.2159 * scale, scale, 1.0];
+            for index in 0..count {
+                let actual = pixels[8 * width as usize + index * 16 + 8];
+                let close = actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| (actual - expected).abs() < 0.01 * scale);
+                assert!(
+                    close,
+                    "primitive {index}: {actual:?}, expected {expected:?}"
+                );
+            }
+
+            // Captures are in sRGB whatever the display is.
+            let image = renderer.render_scene_to_image(&scene, size)?;
+            for index in 0..count {
+                let pixel = image.pixels()[8 * width as usize + index * 16 + 8];
+                for (actual, expected) in pixel.into_iter().zip([0xff, 0x80, 0x40, 0xff]) {
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "primitive {index}: {pixel:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn renderer_restores_rasterizer_after_another_renderer_drops() -> Result<()> {
         let devices = DirectXDevices::new()?;
-        let mut renderer =
-            D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
-        let mut other = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        let mut renderer = sdr_renderer(&devices)?;
+        let mut other = sdr_renderer(&devices)?;
         let scene = Scene::default();
         renderer.render(&scene, CLEAR_COLOR)?;
         // SAFETY: both renderers share this live immediate context on the test thread.
@@ -377,8 +618,7 @@ mod tests {
         const MARKER: GUID = GUID::from_u128(0x6d0f4b0e_39d5_4a53_9d0c_0b7f0f6a3920);
 
         let devices = DirectXDevices::new()?;
-        let mut renderer =
-            D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        let mut renderer = sdr_renderer(&devices)?;
         renderer.render(&Scene::default(), CLEAR_COLOR)?;
 
         // The view holds a reference to its private data until D3D11 destroys it.

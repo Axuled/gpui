@@ -50,6 +50,7 @@ mod focus;
 mod geometry;
 mod gestures;
 mod global;
+mod gpu_surface;
 mod image_format;
 mod input;
 mod inspector;
@@ -173,8 +174,6 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
 pub use elements::{
@@ -188,7 +187,7 @@ pub use elements::{
     ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
     StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
     UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
-    container_query, deferred, div, image_cache, img, list, svg, uniform_list,
+    container_query, deferred, div, image_cache, img, list, surface, svg, uniform_list,
 };
 pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
@@ -211,6 +210,10 @@ pub use gestures::{
     ScrollPhysics,
 };
 pub use global::{Global, ReadGlobal, UpdateGlobal};
+pub use gpu_surface::{
+    GpuSurfaceDesc, GpuSurfaceFormat, GpuSurfaceFrame, GpuSurfaceHandle, GpuSurfaceSlotDesc,
+    HdrDisplayInfo, SurfaceAlphaMode, SurfaceColorSpace, WindowColorMode,
+};
 pub use gpui_macros::{
     AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
 };
@@ -240,10 +243,10 @@ pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
     FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
+    MouseClickEvent, MouseDeltaEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,
-    PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent, TouchDragEvent,
-    TouchEvent, TouchId, TouchPhase,
+    PointerLockOptions, PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent,
+    TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,
@@ -318,10 +321,9 @@ pub use profiler::{
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
     BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, RoundedClip, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline,
-    quad_depth,
-    quad_depth_scale,
+    PaintNativeView, PaintSurface, PaintSurfaceContent, PaintedPath, PathPaint, PolychromeSprite,
+    Primitive, PrimitiveBatch, Quad, RoundedClip, Scene, Shadow, SpriteAnimationId, SubpixelSprite,
+    Underline, quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{

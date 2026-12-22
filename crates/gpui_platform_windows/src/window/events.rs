@@ -19,6 +19,7 @@ use windows::{
 use crate::display::WindowsDisplay;
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
+use crate::hdr::hdr_display_info;
 use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
 #[cfg(feature = "d3d11")]
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
@@ -68,6 +69,7 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_KILLFOCUS => self.handle_kill_focus_msg(),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
@@ -90,6 +92,7 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_INPUT => self.handle_raw_input_msg(lparam),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -155,6 +158,7 @@ impl WindowsWindowInner {
 
     fn handle_move_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         self.state.sync_geometry();
+        self.reapply_pointer_lock_clip();
         // WM_MOVE can precede WM_SIZE, so the previous client size can't locate the new window.
         // SAFETY: This is the live HWND receiving WM_MOVE.
         let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
@@ -199,6 +203,7 @@ impl WindowsWindowInner {
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
+            self.release_pointer_lock();
             self.state
                 .restore_from_minimized
                 .set(self.state.callbacks.request_frame.take());
@@ -222,6 +227,7 @@ impl WindowsWindowInner {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
+        self.reapply_pointer_lock_clip();
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
         }
@@ -232,6 +238,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+        self.release_pointer_lock();
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -272,6 +279,8 @@ impl WindowsWindowInner {
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
+        // Released even if the app keeps the window open, as it may ask the user first.
+        self.release_pointer_lock();
         if let Some(mut callback) = self.state.callbacks.should_close.take() {
             let should_close = callback();
             self.state.callbacks.should_close.set(Some(callback));
@@ -290,6 +299,7 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        self.release_pointer_lock();
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.
@@ -310,6 +320,10 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        // Raw input reports the movement. These are only where the confined cursor ends up.
+        if self.is_pointer_locked() {
+            return Some(0);
+        }
         self.start_tracking_mouse(handle, TME_LEAVE);
 
         let x = lparam.signed_loword() as f32;
@@ -334,7 +348,10 @@ impl WindowsWindowInner {
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
         // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+        // After a pointer lock GPUI's position may be out of date, so an unchanged one counts too.
+        let is_stale = self.state.pointer_lock.position_is_stale.take();
+        if !is_stale && pressed_button.is_none() && new_position == self.state.mouse_position.get()
+        {
             return Some(1);
         }
         self.restore_cursor_after_hide();
@@ -412,6 +429,9 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if self.pointer_lock_consumes_key(wparam, lparam) {
+            return Some(0);
+        }
         let Some(input) = handle_key_event(
             wparam,
             lparam,
@@ -501,8 +521,10 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         self.state.pending_caption_cancel.set(None);
-        // SAFETY: The receiving HWND belongs to this UI thread.
-        unsafe { SetCapture(handle) };
+        if !self.is_pointer_locked() {
+            // SAFETY: The receiving HWND belongs to this UI thread.
+            unsafe { SetCapture(handle) };
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -534,7 +556,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         // Client presses take the capture too; keep it while a caption press
         // still owns it.
-        if !self.state.caption_button_press.get().is_held() {
+        if !self.is_pointer_locked() && !self.state.caption_button_press.get().is_held() {
             // SAFETY: Release the client press's capture on the receiving UI thread.
             unsafe { ReleaseCapture().log_err() };
         }
@@ -900,8 +922,11 @@ impl WindowsWindowInner {
 
         let this = self.clone();
 
-        if !activated && let Some(platform) = self.resources.platform.upgrade() {
-            platform.restore_cursor_visibility();
+        if !activated {
+            self.release_pointer_lock();
+            if let Some(platform) = self.resources.platform.upgrade() {
+                platform.restore_cursor_visibility();
+            }
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -1054,6 +1079,8 @@ impl WindowsWindowInner {
         }
         let new_display = WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(new_monitor))?;
         self.set_display(new_display);
+        // Windows drops the clip when the display mode changes.
+        self.reapply_pointer_lock_clip();
         Some(0)
     }
 
@@ -1066,6 +1093,9 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                if !this.destroyed.get() {
+                    this.set_hdr_display_info(hdr_display_info(display.handle));
+                }
                 if let Some(mut callback) = this.state.callbacks.display_changed.take() {
                     callback();
                     this.state.callbacks.display_changed.set(Some(callback));
@@ -1074,7 +1104,21 @@ impl WindowsWindowInner {
             .detach();
     }
 
+    pub(super) fn set_hdr_display_info(&self, info: HdrDisplayInfo) {
+        if self.state.hdr_display_info.replace(info) == info {
+            return;
+        }
+        self.state.renderer.borrow_mut().set_hdr_display_info(info);
+        if let Some(mut callback) = self.state.callbacks.hdr_display_change.take() {
+            callback(info);
+            self.state.callbacks.hdr_display_change.set(Some(callback));
+        }
+    }
+
     fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
+        if self.is_pointer_locked() {
+            return Some(HTCLIENT as isize);
+        }
         if self.state.is_fullscreen() {
             return None;
         }
@@ -1362,6 +1406,11 @@ impl WindowsWindowInner {
     }
 
     fn handle_set_cursor(&self, lparam: LPARAM) -> Option<isize> {
+        if self.is_pointer_locked() {
+            // SAFETY: Hiding the cursor takes no pointers.
+            unsafe { SetCursor(None) };
+            return Some(1);
+        }
         let resizing = matches!(
             lparam.loword() as u32,
             HTLEFT
@@ -1603,7 +1652,7 @@ impl WindowsWindowInner {
     }
 
     #[cfg(feature = "d3d11")]
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
+    fn handle_device_lost(self: &Rc<Self>, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
@@ -1621,6 +1670,17 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        // This message can arrive while GPUI is updating the window.
+        let this = self.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                if let Some(mut callback) = this.state.callbacks.gpu_device_lost.take() {
+                    callback();
+                    this.state.callbacks.gpu_device_lost.set(Some(callback));
+                }
+            })
+            .detach();
         Some(0)
     }
 

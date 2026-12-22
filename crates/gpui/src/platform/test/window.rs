@@ -2,13 +2,15 @@
 use crate::WindowControlArea;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
-    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
-    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    DrawOutcome, GpuSpecs, GpuSurfaceDesc, GpuSurfaceFrame, GpuSurfaceHandle, HdrDisplayInfo,
+    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
+    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PointerLockOptions, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
     TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
     WindowParams, WindowVisibility,
     platform::test::{TestDisplay, TestPlatform},
 };
+use anyhow::Context as _;
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -55,6 +57,14 @@ pub(crate) struct TestWindowState {
     virtual_keyboard_dismissals: usize,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
+    hdr_display_info: HdrDisplayInfo,
+    hdr_display_change_callback: Option<Box<dyn FnMut(HdrDisplayInfo)>>,
+    gpu_device_lost_callback: Option<Box<dyn FnMut()>>,
+    /// The options of the lock the window holds, or `None` while the pointer is free.
+    pointer_lock: Option<PointerLockOptions>,
+    pointer_lock_change_callback: Option<Box<dyn FnMut(bool)>>,
+    /// Frames presented to GPU surfaces, or `None` while they are unsupported.
+    presented_gpu_frames: Option<Vec<(GpuSurfaceHandle, GpuSurfaceFrame)>>,
     appearance_change_callback: Option<Box<dyn FnMut()>>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
@@ -158,6 +168,12 @@ impl TestWindow {
             virtual_keyboard_dismissals: 0,
             moved_callback: None,
             display_changed_callback: None,
+            hdr_display_info: HdrDisplayInfo::default(),
+            hdr_display_change_callback: None,
+            gpu_device_lost_callback: None,
+            pointer_lock: None,
+            pointer_lock_change_callback: None,
+            presented_gpu_frames: None,
             appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
             focused_native_view: None,
@@ -235,6 +251,42 @@ impl TestWindow {
             callback();
             self.0.lock().display_changed_callback = Some(callback);
         }
+    }
+
+    /// Changes the HDR state of the display the window is on.
+    pub fn simulate_hdr_display_change(&self, info: HdrDisplayInfo) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.hdr_display_info = info;
+            state.hdr_display_change_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback(info);
+            self.0.lock().hdr_display_change_callback = Some(callback);
+        }
+    }
+
+    /// Reports that the window recovered from losing its GPU device.
+    pub fn simulate_gpu_device_lost(&self) {
+        let callback = self.0.lock().gpu_device_lost_callback.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().gpu_device_lost_callback = Some(callback);
+        }
+    }
+
+    /// Makes the window accept GPU surfaces, which it draws as nothing.
+    pub fn accept_gpu_surfaces(&self) {
+        self.0.lock().presented_gpu_frames.get_or_insert_default();
+    }
+
+    /// The frames presented to GPU surfaces so far.
+    pub fn presented_gpu_frames(&self) -> Vec<(GpuSurfaceHandle, GpuSurfaceFrame)> {
+        self.0
+            .lock()
+            .presented_gpu_frames
+            .clone()
+            .unwrap_or_default()
     }
 
     pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
@@ -343,6 +395,9 @@ impl TestWindow {
     }
 
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
+        if !active {
+            self.release_pointer_lock();
+        }
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.active_status_change_callback.take() else {
             return;
@@ -407,7 +462,38 @@ impl TestWindow {
         }
     }
 
+    fn notify_pointer_lock_change(&self, locked: bool) {
+        let callback = self.0.lock().pointer_lock_change_callback.take();
+        if let Some(mut callback) = callback {
+            callback(locked);
+            self.0
+                .lock()
+                .pointer_lock_change_callback
+                .get_or_insert(callback);
+        }
+    }
+
+    /// Whether pointer lock keeps `event` from the window, releasing the lock on Escape.
+    fn pointer_lock_consumes(&self, event: &PlatformInput) -> bool {
+        let Some(options) = self.0.lock().pointer_lock else {
+            return false;
+        };
+        match event {
+            PlatformInput::MouseMove(_) => true,
+            PlatformInput::KeyDown(event)
+                if options.release_on_escape && event.keystroke.key == "escape" =>
+            {
+                self.release_pointer_lock();
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
+        if self.pointer_lock_consumes(&event) {
+            return true;
+        }
         if let PlatformInput::MouseMove(_) = &event {
             self.restore_cursor_visibility();
         }
@@ -885,6 +971,69 @@ impl PlatformWindow for TestWindow {
 
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
         self.0.lock().native_view_focused_callback = Some(callback);
+    }
+
+    fn hdr_display_info(&self) -> HdrDisplayInfo {
+        self.0.lock().hdr_display_info
+    }
+
+    fn on_hdr_display_change(&self, callback: Box<dyn FnMut(HdrDisplayInfo)>) {
+        self.0.lock().hdr_display_change_callback = Some(callback);
+    }
+
+    fn on_gpu_device_lost(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().gpu_device_lost_callback = Some(callback);
+    }
+
+    fn register_gpu_surface(&self, desc: GpuSurfaceDesc) -> anyhow::Result<GpuSurfaceHandle> {
+        anyhow::ensure!(
+            self.0.lock().presented_gpu_frames.is_some(),
+            "call `TestWindow::accept_gpu_surfaces` to use GPU surfaces in a test window"
+        );
+        desc.validate()?;
+        Ok(GpuSurfaceHandle {
+            id: 1,
+            width: desc.width,
+            height: desc.height,
+            generation: 1,
+        })
+    }
+
+    fn present_gpu_surface(
+        &self,
+        handle: GpuSurfaceHandle,
+        frame: GpuSurfaceFrame,
+    ) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .presented_gpu_frames
+            .as_mut()
+            .context("no GPU surface is registered")?
+            .push((handle, frame));
+        Ok(())
+    }
+
+    fn request_pointer_lock(&self, options: PointerLockOptions) -> bool {
+        let previous = self.0.lock().pointer_lock.replace(options);
+        if previous.is_none() {
+            self.notify_pointer_lock_change(true);
+        }
+        true
+    }
+
+    fn release_pointer_lock(&self) {
+        let released = self.0.lock().pointer_lock.take();
+        if released.is_some() {
+            self.notify_pointer_lock_change(false);
+        }
+    }
+
+    fn is_pointer_locked(&self) -> bool {
+        self.0.lock().pointer_lock.is_some()
+    }
+
+    fn on_pointer_lock_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.lock().pointer_lock_change_callback = Some(callback);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {

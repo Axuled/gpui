@@ -6,10 +6,10 @@ use crate::{
     Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
     FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDeltaEvent, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow,
+    ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style,
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
     geometry::PrecisePixels, point, px, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -317,6 +317,26 @@ impl Interactivity {
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
+    }
+
+    /// Bind the given callback to relative mouse movement while the pointer is locked, during the
+    /// bubble phase. It runs whether or not this element is hovered, as a locked pointer doesn't
+    /// move. See [`Window::request_pointer_lock`].
+    /// The imperative API equivalent to [`InteractiveElement::on_mouse_delta`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_mouse_delta(
+        &mut self,
+        listener: impl Fn(&MouseDeltaEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseDeltaEvent>(
+                move |event, phase, _, window, cx| {
+                    if phase == DispatchPhase::Bubble {
                         (listener)(event, window, cx);
                     }
                 },
@@ -1078,6 +1098,20 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_mouse_move(listener);
+        self
+    }
+
+    /// Bind the given callback to relative mouse movement while the pointer is locked, during the
+    /// bubble phase. It runs whether or not this element is hovered, as a locked pointer doesn't
+    /// move. See [`Window::request_pointer_lock`].
+    /// The fluent API equivalent to [`Interactivity::on_mouse_delta`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_mouse_delta(
+        mut self,
+        listener: impl Fn(&MouseDeltaEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_mouse_delta(listener);
         self
     }
 
@@ -3155,7 +3189,6 @@ impl Interactivity {
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_bounds = element_state.tooltip_source_bounds.clone();
-                    let tooltip_hitbox_id = tooltip_hitbox_id.clone();
                     move |window: &Window| {
                         let is_hovered = tooltip_hitbox_id
                             .get()

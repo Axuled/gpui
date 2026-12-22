@@ -4,6 +4,8 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+mod external_surface;
+mod hdr;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
 
@@ -14,9 +16,10 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gpui::{HdrDisplayInfo, WindowColorMode};
 use windows::Win32::Foundation::HWND;
 
-use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use directx_devices::{DirectXDevices, adapter_luid, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
@@ -53,11 +56,19 @@ impl D3D11Session {
         !self.disable_direct_composition
     }
 
-    /// Creates the renderer for a window with the platform's font preferences.
+    /// Identifies the adapter that draws the windows, in the layout of Vulkan's `deviceLUID`.
+    pub fn adapter_luid(&self) -> Option<[u8; 8]> {
+        adapter_luid(&self.devices.adapter)
+    }
+
+    /// Creates the renderer for a window with the platform's font preferences. It draws in SDR
+    /// if `color_mode` can't be presented; see [`D3D11Renderer::color_mode`].
     pub fn create_renderer(
         &self,
         hwnd: HWND,
         font_params: FontRenderingParams,
+        color_mode: WindowColorMode,
+        hdr_display: HdrDisplayInfo,
     ) -> Result<D3D11Renderer> {
         D3D11Renderer::new(
             hwnd,
@@ -65,6 +76,8 @@ impl D3D11Session {
             self.disable_direct_composition,
             font_params,
             self.invalidate_devices.clone(),
+            color_mode,
+            hdr_display,
         )
         .context("Creating DirectX renderer")
     }

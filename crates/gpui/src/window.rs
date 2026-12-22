@@ -5,7 +5,9 @@ use crate::Inspector;
 use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
+mod gpu_surface;
 mod pace;
+mod pointer_lock;
 pub use pace::{MarkPace, WheelGlide};
 
 use crate::subscription::SingleSubscriberSet;
@@ -54,10 +56,6 @@ use gpui_util::{
     collections::{FxHashMap, FxHashSet},
     measure, post_inc,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use objc2_core_foundation::CFRetained;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use objc2_core_video::CVPixelBuffer;
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
 use refineable::Refineable;
 use slotmap::SlotMap;
@@ -1458,6 +1456,9 @@ pub struct Window {
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
+    pub(crate) hdr_display_observers: SingleSubscriberSet<gpu_surface::HdrDisplayObserver>,
+    pub(crate) gpu_device_lost_observers: SingleSubscriberSet<AnyObserver>,
+    pub(crate) pointer_lock_observers: SingleSubscriberSet<pointer_lock::PointerLockObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
@@ -1861,6 +1862,7 @@ impl Window {
             tabbing_identifier,
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             use_display_p3,
+            color_mode,
         } = options;
 
         let initial_window_title = titlebar
@@ -1902,6 +1904,7 @@ impl Window {
                 window_min_size,
                 app_id: app_id.clone(),
                 icon,
+                color_mode,
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
                 #[cfg(target_os = "macos")]
@@ -2433,6 +2436,8 @@ impl Window {
                     .log_err();
             }
         }));
+        gpu_surface::observe_platform_window(handle, platform_window.as_ref(), cx);
+        pointer_lock::observe_platform_window(handle, platform_window.as_ref(), cx);
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
@@ -2655,6 +2660,9 @@ impl Window {
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
             button_layout_observers: SingleSubscriberSet::new(),
+            hdr_display_observers: SingleSubscriberSet::new(),
+            gpu_device_lost_observers: SingleSubscriberSet::new(),
+            pointer_lock_observers: SingleSubscriberSet::new(),
             active,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
@@ -4822,7 +4830,7 @@ impl Window {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
             });
-            let view = tooltip_request.tooltip.view.clone();
+            let view = tooltip_request.tooltip.view;
             let since = match self.tooltip_shown.as_ref() {
                 Some(shown) if shown.view.entity_id() == view.entity_id() => shown.since,
                 _ => now,
@@ -6696,29 +6704,6 @@ impl Window {
         Ok(())
     }
 
-    /// Paint a surface into the scene for the next frame at the current z-index.
-    ///
-    /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub fn paint_surface(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        image_buffer: CFRetained<CVPixelBuffer>,
-    ) {
-        use crate::PaintSurface;
-
-        self.invalidator.debug_assert_paint();
-
-        let bounds = self.snap_bounds(bounds);
-        let content_mask = self.snapped_content_mask();
-        self.rendered_frame.insert_primitive(PaintSurface {
-            order: 0,
-            bounds,
-            content_mask,
-            image_buffer,
-        });
-    }
-
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
     /// layout is being requested, along with the layout ids of any children. This method is called during
     /// calls to the [`Element::request_layout`] trait method and enables any element to participate in layout.
@@ -7402,6 +7387,7 @@ impl Window {
             PlatformInput::Touch(_) => InputModality::Touch,
             PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::MouseDelta(_)
             | PlatformInput::MousePressure(_)
             | PlatformInput::MouseExited(_)
             | PlatformInput::Scroll(_)
@@ -7428,6 +7414,10 @@ impl Window {
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
+            }
+            PlatformInput::MouseDelta(mouse_delta) => {
+                self.modifiers = mouse_delta.modifiers;
+                PlatformInput::MouseDelta(mouse_delta)
             }
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
@@ -7540,13 +7530,17 @@ impl Window {
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
             | PlatformInput::KeyDown(_) => true,
-            PlatformInput::MouseExited(_)
+            PlatformInput::MouseDelta(_)
+            | PlatformInput::MouseExited(_)
             | PlatformInput::FileDrop(_)
             | PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
-        if let Some(any_mouse_event) = event.mouse_event() {
+        if let PlatformInput::MouseDelta(mouse_delta) = &event {
+            // The pointer itself stays put, so hover and the cursor style can't have changed.
+            self.dispatch_mouse_listeners(mouse_delta, cx);
+        } else if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
@@ -7758,16 +7752,7 @@ impl Window {
             self.text_selection.press_begins();
         }
 
-        let root = self.rendered_frame.records.root();
-
-        // Capture phase, events bubble from back to front. Handlers for this phase are used for
-        // special purposes, such as detecting events outside of a given Bounds.
-        self.dispatch_mouse_listeners_capture(root, event, cx);
-
-        // Bubble phase, where most normal handlers do their work.
-        if cx.is_propagating() {
-            self.dispatch_mouse_listeners_bubble(root, event, cx);
-        }
+        self.dispatch_mouse_listeners(event, cx);
 
         if event.is::<MouseUpEvent>() {
             cx.finish_mouse_drag(self);
@@ -7783,6 +7768,19 @@ impl Window {
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
         // the cursor any earlier would briefly select whatever is under the pointer instead.
         self.reset_cursor_style(cx);
+    }
+
+    fn dispatch_mouse_listeners(&mut self, event: &dyn Any, cx: &mut App) {
+        let root = self.rendered_frame.records.root();
+
+        // Capture phase, events bubble from back to front. Handlers for this phase are used for
+        // special purposes, such as detecting events outside of a given Bounds.
+        self.dispatch_mouse_listeners_capture(root, event, cx);
+
+        // Bubble phase, where most normal handlers do their work.
+        if cx.is_propagating() {
+            self.dispatch_mouse_listeners_bubble(root, event, cx);
+        }
     }
 
     fn dispatch_mouse_listeners_capture(

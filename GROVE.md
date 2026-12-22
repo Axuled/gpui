@@ -15,6 +15,19 @@
 ## Topical Patches Active on `grove` (Stage 1 Base)
 
 1. **Patch 88 (Win32 test hygiene):** `crates/gpui_platform_windows/src/platform.rs` marks `test_read_credential_with_username` and `test_read_credential_without_username` `#[ignore]` so local test runs never mutate the host Windows Credential Manager (upstream already ignores `isolated_clipboard_round_trips`).
+2. **HDR windows and shared GPU surfaces:** `WindowOptions::color_mode` and `Window::register_gpu_surface`. Cross-platform design, per policy rule 1:
+   - `crates/gpui` owns the whole API (`gpu_surface.rs`, `window/gpu_surface.rs`) without OS types. Every new `PlatformWindow` method has a default, so other platforms stay SDR and refuse to register surfaces.
+   - **Windows / D3D11:** implemented. scRGB swap chain (`hdr.rs`), NT-handle textures and `ID3D11Fence` (`external_surface.rs`), monitor queries (`gpui_platform_windows/src/hdr.rs`).
+   - **macOS / iOS / Metal:** `CVPixelBuffer` surfaces work as before, without corner radii. The same API maps to an extended linear sRGB `CAMetalLayer`, `IOSurface` textures and `MTLSharedEvent`.
+   - **Linux / wgpu:** maps to dma-buf import with timeline semaphores, and Wayland `color-management-v1`.
+   - **WebGL2:** has no way to share textures between contexts, so surfaces stay unsupported there.
+3. **Pointer lock:** `Window::request_pointer_lock` and `MouseDeltaEvent`. Cross-platform design, per policy rule 1:
+   - `crates/gpui` owns the whole API (`window/pointer_lock.rs`, `interactive.rs`) without OS types. Every new `PlatformWindow` method has a default, so other platforms refuse the lock.
+   - **Windows:** implemented with Raw Input and `ClipCursor` (`gpui_platform_windows/src/window/pointer_lock.rs`).
+   - **macOS:** maps to `CGAssociateMouseAndMouseCursorPosition` and `NSEvent` deltas.
+   - **Linux:** maps to Wayland `pointer-constraints` with `relative-pointer`, and XInput2 raw motion with a pointer grab on X11.
+   - **Web:** maps to the Pointer Lock API with `unadjustedMovement`.
+   - **iOS:** maps to `prefersPointerLocked` with `GCMouse` deltas.
 
 ## Disposition Ledger of Historical `gpui-pre 0.3.8` Patches (121 + 3 Unnumbered)
 

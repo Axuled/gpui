@@ -1,7 +1,10 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
+use gpui::{
+    DevicePixels, GpuSpecs, GpuSurfaceDesc, GpuSurfaceFrame, GpuSurfaceHandle, HdrDisplayInfo,
+    PlatformAtlas, Scene, Size, WindowBackgroundAppearance, WindowColorMode,
+};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
@@ -48,14 +51,22 @@ impl WindowGraphics {
         }
     }
 
-    pub(crate) fn create_renderer(&self, _hwnd: HWND) -> Result<GraphicsRenderer> {
+    pub(crate) fn create_renderer(
+        &self,
+        _hwnd: HWND,
+        _color_mode: WindowColorMode,
+        _hdr_display: HdrDisplayInfo,
+    ) -> Result<GraphicsRenderer> {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref session) => {
                 let params = crate::direct_write::system_font_rendering_params();
-                Ok(GraphicsRenderer::D3D11(
-                    session.create_renderer(_hwnd, params.into())?,
-                ))
+                Ok(GraphicsRenderer::D3D11(session.create_renderer(
+                    _hwnd,
+                    params.into(),
+                    _color_mode,
+                    _hdr_display,
+                )?))
             }
             #[cfg(not(feature = "d3d11"))]
             Self::D3D11(ref session) => match *session {},
@@ -140,6 +151,80 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.trim_gpu_memory(),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
+    pub(crate) fn color_mode(&self) -> WindowColorMode {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.color_mode(),
+            #[cfg(test)]
+            Self::Unrendered => WindowColorMode::Sdr,
+        }
+    }
+
+    pub(crate) fn set_hdr_display_info(&mut self, _hdr_display: HdrDisplayInfo) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.set_hdr_display_info(_hdr_display),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
+    pub(crate) fn adapter_luid(&self) -> Option<[u8; 8]> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.adapter_luid(),
+            #[cfg(test)]
+            Self::Unrendered => None,
+        }
+    }
+
+    pub(crate) fn register_gpu_surface(
+        &mut self,
+        _desc: &GpuSurfaceDesc,
+    ) -> Result<GpuSurfaceHandle> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.register_gpu_surface(_desc),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("Unrendered test windows have no GPU surfaces"),
+        }
+    }
+
+    pub(crate) fn update_gpu_surface(
+        &mut self,
+        _handle: GpuSurfaceHandle,
+        _desc: &GpuSurfaceDesc,
+    ) -> Result<GpuSurfaceHandle> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.update_gpu_surface(_handle, _desc),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("Unrendered test windows have no GPU surfaces"),
+        }
+    }
+
+    pub(crate) fn present_gpu_surface(
+        &mut self,
+        _handle: GpuSurfaceHandle,
+        _frame: GpuSurfaceFrame,
+    ) -> Result<()> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.present_gpu_surface(_handle, _frame),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("Unrendered test windows have no GPU surfaces"),
+        }
+    }
+
+    pub(crate) fn unregister_gpu_surface(&mut self, _handle: GpuSurfaceHandle) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.unregister_gpu_surface(_handle),
             #[cfg(test)]
             Self::Unrendered => {}
         }

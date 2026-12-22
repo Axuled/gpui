@@ -1,7 +1,7 @@
 use crate::{
     AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter,
-    FocusHandle, FocusOutEvent, Focusable, Global, Priority, Reservation, Subscription, Task,
-    WeakEntity, Window, WindowHandle, WindowVisibility, app::Effect,
+    FocusHandle, FocusOutEvent, Focusable, Global, HdrDisplayInfo, Priority, Reservation,
+    Subscription, Task, WeakEntity, Window, WindowHandle, WindowVisibility, app::Effect,
 };
 use anyhow::Result;
 use futures::FutureExt;
@@ -487,6 +487,54 @@ impl<'a, T: 'static> Context<'a, T> {
         let view = self.weak_entity();
         window
             .button_layout_observers
+            .insert(Box::new(move |window, cx| {
+                view.update(cx, |view, cx| callback(view, window, cx))
+                    .is_ok()
+            }))
+    }
+
+    /// Registers a callback invoked when the HDR state of the window's display changes. See
+    /// [`Window::observe_hdr_display_change`].
+    pub fn observe_hdr_display_change(
+        &self,
+        window: &mut Window,
+        mut callback: impl FnMut(&mut T, HdrDisplayInfo, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        let view = self.weak_entity();
+        window
+            .hdr_display_observers
+            .insert(Box::new(move |info, window, cx| {
+                view.update(cx, |view, cx| callback(view, info, window, cx))
+                    .is_ok()
+            }))
+    }
+
+    /// Registers a callback invoked when the window's pointer lock is acquired (`true`) or
+    /// released (`false`). See [`Window::observe_pointer_lock_change`].
+    pub fn observe_pointer_lock_change(
+        &self,
+        window: &mut Window,
+        mut callback: impl FnMut(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        let view = self.weak_entity();
+        window
+            .pointer_lock_observers
+            .insert(Box::new(move |locked, window, cx| {
+                view.update(cx, |view, cx| callback(view, locked, window, cx))
+                    .is_ok()
+            }))
+    }
+
+    /// Registers a callback invoked after the window recovered from losing its GPU device. See
+    /// [`Window::observe_gpu_device_lost`].
+    pub fn observe_gpu_device_lost(
+        &self,
+        window: &mut Window,
+        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        let view = self.weak_entity();
+        window
+            .gpu_device_lost_observers
             .insert(Box::new(move |window, cx| {
                 view.update(cx, |view, cx| callback(view, window, cx))
                     .is_ok()

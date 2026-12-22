@@ -1846,7 +1846,6 @@ impl Element for InteractiveText {
                         let tooltip_is_hoverable = false;
                         let text_layout = text_layout.clone();
                         let ranges = tip_ranges.clone();
-                        let shown_for = shown_for.clone();
                         move |window: &mut Window, cx: &mut App| {
                             let position =
                                 text_layout.index_for_position(window.mouse_position()).ok()?;
