@@ -2009,6 +2009,7 @@ pub struct Interactivity {
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
+    pub(crate) scroll_motion: Option<Rc<RefCell<crate::elements::smooth_scroll::ScrollMotion>>>,
     /// How far the content can scroll, as of this frame's prepaint.
     pub(crate) scroll_max: Point<PrecisePixels>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
@@ -2132,6 +2133,7 @@ impl Interactivity {
                 if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                     let scroll_handle_state = scroll_handle.0.borrow();
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
+                    self.scroll_motion = Some(scroll_handle_state.motion.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
@@ -2140,6 +2142,12 @@ impl Interactivity {
                     self.scroll_offset = Some(
                         element_state
                             .scroll_offset
+                            .get_or_insert_with(Rc::default)
+                            .clone(),
+                    );
+                    self.scroll_motion = Some(
+                        element_state
+                            .scroll_motion
                             .get_or_insert_with(Rc::default)
                             .clone(),
                     );
@@ -2484,16 +2492,15 @@ impl Interactivity {
                 }
                 (before, *offset)
             };
-            if scroll_to_bottom {
-                crate::elements::smooth_scroll::cancel(scroll_offset);
-            } else if after_clamp != before_clamp {
-                crate::elements::smooth_scroll::reconcile_clamp(
-                    scroll_offset,
-                    before_clamp,
-                    after_clamp,
-                );
+            if let Some(scroll_motion) = self.scroll_motion.as_ref() {
+                let mut motion = scroll_motion.borrow_mut();
+                if scroll_to_bottom {
+                    motion.cancel();
+                } else if after_clamp != before_clamp {
+                    motion.reconcile_clamp(before_clamp, after_clamp);
+                }
+                motion.step(scroll_offset, scroll_max, window, cx);
             }
-            crate::elements::smooth_scroll::step(scroll_offset, scroll_max, window, cx);
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
@@ -3345,6 +3352,42 @@ impl Interactivity {
         }
     }
 
+    fn paint_middle_autoscroll_listeners(
+        &self,
+        scroll_motion: &Rc<RefCell<crate::elements::smooth_scroll::ScrollMotion>>,
+        hitbox: &Hitbox,
+        current_view: crate::EntityId,
+        window: &mut Window,
+    ) {
+        let motion = scroll_motion.clone();
+        let hb = hitbox.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            if crate::elements::smooth_scroll::stop_any_auto() {
+                cx.stop_propagation();
+                cx.notify(current_view);
+                return;
+            }
+            if e.button == MouseButton::Middle && hb.should_handle_scroll(window) {
+                motion.borrow_mut().start_auto(e.position);
+                cx.stop_propagation();
+                cx.notify(current_view);
+            }
+        });
+        let motion = scroll_motion.clone();
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, cx| {
+            if phase == DispatchPhase::Bubble
+                && e.button == MouseButton::Middle
+                && motion.borrow_mut().release_auto(e.position)
+            {
+                cx.stop_propagation();
+                cx.notify(current_view);
+            }
+        });
+    }
+
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
@@ -3352,137 +3395,121 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        if let Some(scroll_offset) = self.scroll_offset.clone() {
-            let ongoing_scroll = self.ongoing_scroll.clone();
-            let overflow = style.overflow;
-            let allow_concurrent_scroll = style.allow_concurrent_scroll;
-            let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
-            let line_height = window.line_height();
-            let hitbox = hitbox.clone();
-            let current_view = window.current_view();
-            let scroll_max = self.scroll_max;
-            if overflow.y == Overflow::Scroll {
-                let offset = scroll_offset.clone();
-                let hb = hitbox.clone();
-                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble {
-                        return;
-                    }
-                    if crate::elements::smooth_scroll::auto_active() {
-                        crate::elements::smooth_scroll::stop_auto();
-                        cx.stop_propagation();
-                        cx.notify(current_view);
-                        return;
-                    }
-                    if e.button == MouseButton::Middle && hb.should_handle_scroll(window) {
-                        crate::elements::smooth_scroll::start_auto(&offset, e.position);
-                        cx.stop_propagation();
-                        cx.notify(current_view);
-                    }
-                });
-                let offset = scroll_offset.clone();
-                window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, cx| {
-                    if phase == DispatchPhase::Bubble
-                        && e.button == MouseButton::Middle
-                        && crate::elements::smooth_scroll::release_auto(&offset, e.position)
-                    {
-                        cx.stop_propagation();
-                        cx.notify(current_view);
-                    }
-                });
-            }
-            let scroll_offset_for_smooth = scroll_offset.clone();
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
-                    let effective_line_height = if event.delta.precise() {
-                        line_height
-                    } else {
-                        crate::elements::smooth_scroll::wheel_line_height(cx, line_height)
-                    };
-                    let mut delta = event.delta.pixel_delta(effective_line_height);
-
-                    if restrict_scroll_to_axis
-                        && event.delta.precise()
-                        && let Some(ongoing_scroll) = &ongoing_scroll
-                    {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
-                    }
-
-                    let shift_to_x = event.modifiers.shift
-                        && delta.x.is_zero()
-                        && !delta.y.is_zero()
-                        && overflow.x == Overflow::Scroll;
-                    let mut delta_x = match overflow.x {
-                        Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if shift_to_x
-                                || (!restrict_scroll_to_axis && overflow.y != Overflow::Scroll) =>
-                        {
-                            delta.y
-                        }
-                        Overflow::Visible
-                        | Overflow::Clip
-                        | Overflow::Hidden
-                        | Overflow::Scroll => Pixels::ZERO,
-                    };
-                    let shift_passes_vertical =
-                        shift_to_x || (restrict_scroll_to_axis && event.modifiers.shift && overflow.x != Overflow::Scroll);
-                    let mut delta_y = match overflow.y {
-                        Overflow::Scroll if !delta.y.is_zero() && !shift_passes_vertical => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
-                        {
-                            delta.x
-                        }
-                        Overflow::Visible
-                        | Overflow::Clip
-                        | Overflow::Hidden
-                        | Overflow::Scroll => Pixels::ZERO,
-                    };
-                    if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
-                        if delta_x.abs() > delta_y.abs() {
-                            delta_y = Pixels::ZERO;
-                        } else {
-                            delta_x = Pixels::ZERO;
-                        }
-                    }
-                    if delta_x.is_zero() && delta_y.is_zero() {
-                        return;
-                    }
-                    if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
-                        drop(scroll_offset);
-                        if crate::elements::smooth_scroll::push(
-                            &scroll_offset_for_smooth,
-                            scroll_max,
-                            point(delta_x, delta_y),
-                            Some(cx),
-                        ) {
-                            cx.stop_propagation();
-                            cx.notify(current_view);
-                        }
-                        return;
-                    }
-                    crate::elements::smooth_scroll::cancel(&scroll_offset_for_smooth);
-                    // A stationary axis may have a programmatic offset for the next layout.
-                    if !delta_y.is_zero() {
-                        scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
-                            .clamp(-scroll_max.y, PrecisePixels::ZERO);
-                    }
-                    if !delta_x.is_zero() {
-                        scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
-                            .clamp(-scroll_max.x, PrecisePixels::ZERO);
-                    }
-                    if *scroll_offset != old_scroll_offset {
-                        cx.stop_propagation();
-                        cx.notify(current_view);
-                    }
-                }
-            });
+        let (Some(scroll_offset), Some(scroll_motion)) =
+            (self.scroll_offset.clone(), self.scroll_motion.clone())
+        else {
+            return;
+        };
+        let ongoing_scroll = self.ongoing_scroll.clone();
+        let overflow = style.overflow;
+        let allow_concurrent_scroll = style.allow_concurrent_scroll;
+        let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+        let line_height = window.line_height();
+        let hitbox = hitbox.clone();
+        let current_view = window.current_view();
+        let scroll_max = self.scroll_max;
+        if overflow.y == Overflow::Scroll {
+            self.paint_middle_autoscroll_listeners(&scroll_motion, &hitbox, current_view, window);
         }
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                return;
+            }
+            let effective_line_height = if event.delta.precise() {
+                line_height
+            } else {
+                crate::elements::smooth_scroll::wheel_line_height(cx, line_height)
+            };
+            let mut delta = event.delta.pixel_delta(effective_line_height);
+            if restrict_scroll_to_axis
+                && event.delta.precise()
+                && let Some(ongoing_scroll) = &ongoing_scroll
+            {
+                ongoing_scroll
+                    .borrow_mut()
+                    .filter(&mut delta, event.touch_phase);
+            }
+            let (delta_x, delta_y) = Self::resolve_scroll_axes(
+                delta,
+                overflow,
+                event.modifiers.shift,
+                restrict_scroll_to_axis,
+                allow_concurrent_scroll,
+            );
+            if delta_x.is_zero() && delta_y.is_zero() {
+                return;
+            }
+            if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
+                let old_scroll_offset = *scroll_offset.borrow();
+                if scroll_motion.borrow_mut().push(
+                    old_scroll_offset,
+                    scroll_max,
+                    point(delta_x, delta_y),
+                    Some(cx),
+                ) {
+                    cx.stop_propagation();
+                    cx.notify(current_view);
+                }
+                return;
+            }
+            scroll_motion.borrow_mut().cancel();
+            let mut offset = scroll_offset.borrow_mut();
+            let old_scroll_offset = *offset;
+            if !delta_y.is_zero() {
+                offset.y = (offset.y + PrecisePixels::from(delta_y))
+                    .clamp(-scroll_max.y, PrecisePixels::ZERO);
+            }
+            if !delta_x.is_zero() {
+                offset.x = (offset.x + PrecisePixels::from(delta_x))
+                    .clamp(-scroll_max.x, PrecisePixels::ZERO);
+            }
+            if *offset != old_scroll_offset {
+                scroll_motion.borrow_mut().bump_user_scroll();
+                cx.stop_propagation();
+                cx.notify(current_view);
+            }
+        });
+    }
+
+    fn resolve_scroll_axes(
+        delta: Point<Pixels>,
+        overflow: Point<Overflow>,
+        shift: bool,
+        restrict_scroll_to_axis: bool,
+        allow_concurrent_scroll: bool,
+    ) -> (Pixels, Pixels) {
+        let shift_to_x =
+            shift && delta.x.is_zero() && !delta.y.is_zero() && overflow.x == Overflow::Scroll;
+        let mut delta_x = match overflow.x {
+            Overflow::Scroll if !delta.x.is_zero() => delta.x,
+            Overflow::Scroll
+                if shift_to_x || (!restrict_scroll_to_axis && overflow.y != Overflow::Scroll) =>
+            {
+                delta.y
+            }
+            Overflow::Visible | Overflow::Clip | Overflow::Hidden | Overflow::Scroll => {
+                Pixels::ZERO
+            }
+        };
+        let shift_passes_vertical =
+            shift_to_x || (restrict_scroll_to_axis && shift && overflow.x != Overflow::Scroll);
+        let mut delta_y = match overflow.y {
+            Overflow::Scroll if !delta.y.is_zero() && !shift_passes_vertical => delta.y,
+            Overflow::Scroll if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll => {
+                delta.x
+            }
+            Overflow::Visible | Overflow::Clip | Overflow::Hidden | Overflow::Scroll => {
+                Pixels::ZERO
+            }
+        };
+        if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
+            if delta_x.abs() > delta_y.abs() {
+                delta_y = Pixels::ZERO;
+            } else {
+                delta_x = Pixels::ZERO;
+            }
+        }
+        (delta_x, delta_y)
     }
 
     /// Compute the visual style for this element, based on the current bounds and the element's state.
@@ -3724,6 +3751,7 @@ pub struct InteractiveElementState {
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<crate::window::FocusGeneration>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
+    pub(crate) scroll_motion: Option<Rc<RefCell<crate::elements::smooth_scroll::ScrollMotion>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
@@ -4011,6 +4039,7 @@ impl ScrollAnchor {
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
+    motion: Rc<RefCell<crate::elements::smooth_scroll::ScrollMotion>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<PrecisePixels>,
@@ -4209,24 +4238,44 @@ impl ScrollHandle {
         self.0.borrow().max_offset.map(Pixels::from)
     }
 
-    /// Grove: apply a wheel event to this scroll handle vertically (gliding for discrete
-    /// notches, 1:1 for precise touchpads, Patch 94). Returns `true` if it will move.
-    pub fn wheel(&self, event: &ScrollEvent, line_height: Pixels) -> bool {
-        let offset = self.0.borrow().offset.clone();
-        let delta = event.delta.pixel_delta(line_height);
+    /// Monotonic counter incremented synchronously on Frame 0 whenever user scroll input
+    /// (wheel, trackpad, or autoscroll) is accepted by this handle. Programmatic calls
+    /// (`set_offset`, `scroll_to_bottom`, `scroll_to_item`) do not change it.
+    pub fn user_scroll_gen(&self) -> u64 {
+        self.0.borrow().motion.borrow().user_scroll_gen()
+    }
+
+    /// Apply a wheel event to this scroll handle vertically using the unified `WheelGlide`
+    /// physics and `reduce_motion` settings. Returns `true` if it moved or started gliding.
+    pub fn wheel(&self, event: &ScrollEvent, fallback_line_height: Pixels, cx: &App) -> bool {
+        let (offset, motion, max) = {
+            let state = self.0.borrow();
+            (state.offset.clone(), state.motion.clone(), state.max_offset)
+        };
+        let effective_line_height = if event.delta.precise() {
+            fallback_line_height
+        } else {
+            crate::elements::smooth_scroll::wheel_line_height(cx, fallback_line_height)
+        };
+        let delta = event.delta.pixel_delta(effective_line_height);
         if delta.y.is_zero() {
             return false;
         }
-        if !event.delta.precise() {
-            let max = self.0.borrow().max_offset;
-            return crate::elements::smooth_scroll::push(&offset, max, point(px(0.), delta.y), None);
+        if !event.delta.precise() && crate::elements::smooth_scroll::glide_enabled(cx) {
+            let now_offset = *offset.borrow();
+            return motion
+                .borrow_mut()
+                .push(now_offset, max, point(px(0.), delta.y), Some(cx));
         }
-        crate::elements::smooth_scroll::cancel(&offset);
-        let max = self.0.borrow().max_offset.y;
+        let mut motion_guard = motion.borrow_mut();
+        motion_guard.cancel();
         let mut now = offset.borrow_mut();
-        let to = (now.y + PrecisePixels::from(delta.y)).clamp(-max, PrecisePixels::ZERO);
+        let to = (now.y + PrecisePixels::from(delta.y)).clamp(-max.y, PrecisePixels::ZERO);
         let moved = to != now.y;
         now.y = to;
+        if moved {
+            motion_guard.bump_user_scroll();
+        }
         moved
     }
 
@@ -4332,7 +4381,7 @@ impl ScrollHandle {
                 let changed = *scroll_offset != before;
                 drop(scroll_offset);
                 if changed {
-                    crate::elements::smooth_scroll::cancel(&state.offset);
+                    state.motion.borrow_mut().cancel();
                 }
                 None
             }
@@ -4344,7 +4393,7 @@ impl ScrollHandle {
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
-        crate::elements::smooth_scroll::cancel(&state.offset);
+        state.motion.borrow_mut().cancel();
         state.scroll_to_bottom = true;
     }
 
@@ -4353,7 +4402,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
-        crate::elements::smooth_scroll::cancel(&state.offset);
+        state.motion.borrow_mut().cancel();
         *state.offset.borrow_mut() = position.map(PrecisePixels::from);
     }
 
@@ -7083,26 +7132,75 @@ mod tests {
             "zero-delta precise horizontal swipe must not cancel active vertical glide (-60); got {after_horiz}"
         );
 
-        // 7. Enabling reduce_motion snaps ScrollHandle::wheel glides immediately in 1 frame.
-        cx.update(|_, cx| cx.set_reduce_motion(true));
+        // 7. ScrollHandle::wheel honors WheelGlide.line, user_scroll_gen on Frame 0, and reduce_motion.
+        cx.update(|_, cx| {
+            cx.set_global(crate::WheelGlide {
+                rest: Some(std::time::Duration::from_millis(180)),
+                again: Some(std::time::Duration::from_millis(120)),
+                line: px(100.0 / 3.0),
+            });
+            cx.set_reduce_motion(false);
+        });
         tall_lane.set_offset(point(px(0.), px(0.)));
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        let moved = tall_lane.wheel(
-            &ScrollEvent {
-                position: point(px(50.), px(50.)),
-                delta: ScrollDelta::Lines(point(0., -2.)),
-                ..Default::default()
-            },
-            px(20.),
-        );
+        let gen0 = tall_lane.user_scroll_gen();
+        let moved = cx.update(|_, cx| {
+            tall_lane.wheel(
+                &ScrollEvent {
+                    position: point(px(50.), px(50.)),
+                    delta: ScrollDelta::Lines(point(0., -3.)),
+                    ..Default::default()
+                },
+                px(16.),
+                cx,
+            )
+        });
         assert!(moved);
+        assert_eq!(
+            tall_lane.user_scroll_gen(),
+            gen0 + 1,
+            "ScrollHandle::wheel must bump user_scroll_gen synchronously on Frame 0"
+        );
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(6));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let wheel_settled = f32::from(tall_lane.offset().y);
+        assert!(
+            (wheel_settled - (-100.0)).abs() <= 0.5,
+            "ScrollHandle::wheel must use WheelGlide.line (3 * 33.333 = -100px), not fallback 16px; got {wheel_settled}"
+        );
+
+        // Enabling reduce_motion snaps ScrollHandle::wheel immediately with zero glide.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let gen1 = tall_lane.user_scroll_gen();
+        tall_lane.set_offset(point(px(0.), px(0.)));
+        assert_eq!(
+            tall_lane.user_scroll_gen(),
+            gen1,
+            "programmatic set_offset must not bump user_scroll_gen"
+        );
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        assert_eq!(
-            tall_lane.offset().y,
-            px(-40.),
-            "reduce_motion must snap ScrollHandle::wheel glide immediately on next frame"
+        let moved = cx.update(|_, cx| {
+            tall_lane.wheel(
+                &ScrollEvent {
+                    position: point(px(50.), px(50.)),
+                    delta: ScrollDelta::Lines(point(0., -3.)),
+                    ..Default::default()
+                },
+                px(16.),
+                cx,
+            )
+        });
+        assert!(moved);
+        assert_eq!(tall_lane.user_scroll_gen(), gen1 + 1);
+        assert!(
+            (f32::from(tall_lane.offset().y) - (-100.0)).abs() <= 0.5,
+            "reduce_motion must snap ScrollHandle::wheel immediately to -100px; got {:?}",
+            tall_lane.offset().y
         );
     }
 }

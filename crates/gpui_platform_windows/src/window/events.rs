@@ -689,9 +689,19 @@ impl WindowsWindowInner {
                 .wheel_scroll_lines
                 .get(),
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+        let logical_size = self.state.client_size.get().to_pixels(scale_factor);
+        let viewport_extent = if modifiers.shift {
+            logical_size.width
+        } else {
+            logical_size.height
+        };
+        let delta = classify_windows_wheel_delta(
+            wparam.signed_hiword(),
+            wheel_scroll_amount,
+            viewport_extent,
+            modifiers.shift,
+            false,
+        );
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -699,16 +709,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -734,9 +735,14 @@ impl WindowsWindowInner {
             .mouse_wheel_settings
             .wheel_scroll_chars
             .get();
-
-        let wheel_distance =
-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
+        let viewport_extent = self.state.client_size.get().to_pixels(scale_factor).width;
+        let delta = classify_windows_wheel_delta(
+            wparam.signed_hiword(),
+            wheel_scroll_chars,
+            viewport_extent,
+            true,
+            true,
+        );
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -744,10 +750,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(Point {
-                x: wheel_distance,
-                y: 0.0,
-            }),
+            delta,
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -1984,6 +1987,69 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
     }
 }
 
+/// Logical pixels per nominal Windows wheel line for high-resolution sub-detent ticks
+/// so one full 120-unit rotation at Windows' default 3 lines matches one 100 px discrete notch.
+const HIGH_RES_LINE_PX: f32 = 100.0 / 3.0;
+const PAGE_SCROLL_FRACTION: f32 = 0.85;
+const MIN_PAGE_LINES: f32 = 4.0;
+const MAX_PAGE_LINES: f32 = 40.0;
+
+/// Classifies a Windows `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` `hiword` delta into:
+/// - `ScrollDelta::Pixels` (1:1 immediate) for high-resolution sub-detent ticks (`0 < |raw| < 120`),
+/// - `ScrollDelta::Lines` (smooth-glideable) for discrete wheel detents (`|raw| >= 120`),
+/// - a bounded viewport-proportional page step when `wheel_scroll_amount == u32::MAX` (`WHEEL_PAGESCROLL`).
+pub(crate) fn classify_windows_wheel_delta(
+    raw_delta: i16,
+    wheel_scroll_amount: u32,
+    viewport_extent: Pixels,
+    to_x: bool,
+    negate: bool,
+) -> ScrollDelta {
+    if raw_delta == 0 || wheel_scroll_amount == 0 {
+        return ScrollDelta::Lines(Point::default());
+    }
+    let signed_raw = if negate {
+        -(raw_delta as f32)
+    } else {
+        raw_delta as f32
+    };
+    let notches = signed_raw / WHEEL_DELTA as f32;
+    let is_high_res = (raw_delta as i32).abs() < WHEEL_DELTA as i32;
+    if wheel_scroll_amount == u32::MAX {
+        let page_px = (f32::from(viewport_extent) * PAGE_SCROLL_FRACTION).max(HIGH_RES_LINE_PX);
+        if is_high_res {
+            let delta = px(notches * page_px);
+            return ScrollDelta::Pixels(if to_x {
+                Point::new(delta, px(0.))
+            } else {
+                Point::new(px(0.), delta)
+            });
+        }
+        let page_lines = (page_px / HIGH_RES_LINE_PX).clamp(MIN_PAGE_LINES, MAX_PAGE_LINES);
+        let lines = notches * page_lines;
+        return ScrollDelta::Lines(if to_x {
+            Point::new(lines, 0.0)
+        } else {
+            Point::new(0.0, lines)
+        });
+    }
+    if is_high_res {
+        let delta = px(notches * wheel_scroll_amount as f32 * HIGH_RES_LINE_PX);
+        ScrollDelta::Pixels(if to_x {
+            Point::new(delta, px(0.))
+        } else {
+            Point::new(px(0.), delta)
+        })
+    } else {
+        let lines = notches * wheel_scroll_amount as f32;
+        ScrollDelta::Lines(if to_x {
+            Point::new(lines, 0.0)
+        } else {
+            Point::new(0.0, lines)
+        })
+    }
+}
+
 pub(super) fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
@@ -2009,7 +2075,8 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{classify_windows_wheel_delta, hidden_titlebar_getobject_result};
+    use gpui::{ScrollDelta, px};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
         UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
@@ -2039,5 +2106,66 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn windows_wheel_delta_classifies_high_res_discrete_and_page_scroll() {
+        // Discrete 120-unit detent -> ScrollDelta::Lines(0, -3).
+        let discrete = classify_windows_wheel_delta(-120, 3, px(800.), false, false);
+        match discrete {
+            ScrollDelta::Lines(p) => {
+                assert_eq!(p.x, 0.0);
+                assert!((p.y - (-3.0)).abs() < 1e-4);
+            }
+            other => panic!("expected Lines for discrete detent, got {other:?}"),
+        }
+
+        // High-res sub-detent (-15 * 8 == -120) -> ScrollDelta::Pixels summing to -100.0px.
+        let mut sum_px = 0.0_f32;
+        for _ in 0..8 {
+            match classify_windows_wheel_delta(-15, 3, px(800.), false, false) {
+                ScrollDelta::Pixels(p) => {
+                    assert_eq!(p.x, px(0.));
+                    sum_px += f32::from(p.y);
+                }
+                other => panic!("expected Pixels for high-res sub-detent, got {other:?}"),
+            }
+        }
+        assert!(
+            (sum_px - (-100.0)).abs() < 0.1,
+            "8 sub-detent ticks of -15 must equal -100.0px, got {sum_px}"
+        );
+
+        // WHEEL_PAGESCROLL (u32::MAX) -> bounded page step, never 4.29e9.
+        match classify_windows_wheel_delta(-120, u32::MAX, px(800.), false, false) {
+            ScrollDelta::Lines(p) => {
+                assert!(p.y.is_finite());
+                assert!(p.y < -4.0 && p.y >= -40.0, "unexpected page lines: {}", p.y);
+            }
+            other => panic!("expected Lines for discrete WHEEL_PAGESCROLL, got {other:?}"),
+        }
+        match classify_windows_wheel_delta(-30, u32::MAX, px(800.), false, false) {
+            ScrollDelta::Pixels(p) => {
+                let expected = -0.25 * 800.0 * 0.85;
+                assert!((f32::from(p.y) - expected).abs() < 0.1);
+            }
+            other => panic!("expected Pixels for high-res WHEEL_PAGESCROLL, got {other:?}"),
+        }
+
+        // Horizontal WM_MOUSEHWHEEL negates positive tilt-right into negative delta.x.
+        match classify_windows_wheel_delta(30, 3, px(1200.), true, true) {
+            ScrollDelta::Pixels(p) => {
+                assert_eq!(p.y, px(0.));
+                assert!((f32::from(p.x) - (-25.0)).abs() < 0.1);
+            }
+            other => panic!("expected Pixels for high-res horizontal wheel, got {other:?}"),
+        }
+        match classify_windows_wheel_delta(120, 3, px(1200.), true, true) {
+            ScrollDelta::Lines(p) => {
+                assert_eq!(p.y, 0.0);
+                assert!((p.x - (-3.0)).abs() < 1e-4);
+            }
+            other => panic!("expected Lines for discrete horizontal wheel, got {other:?}"),
+        }
     }
 }

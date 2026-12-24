@@ -1,14 +1,12 @@
-//! Smooth mouse-wheel notch glide and middle-button autoscroll shared by
-//! scrollable `Div` / `ScrollHandle` containers and `List` (Patches 11, 65, 94).
+//! Unified smooth mouse-wheel notch glide and middle-button autoscroll engine
+//! owned directly by `ScrollHandleState` / `InteractiveElementState` (`ScrollMotion`)
+//! and `ListState` (`ListMotion`) with zero global scroll maps.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::{
-    App, ListState, Pixels, Point, WheelGlide, Window, clock_now, geometry::PrecisePixels, px,
-};
+use crate::{App, Pixels, Point, WheelGlide, Window, clock_now, geometry::PrecisePixels, px};
 
 const EXTERNAL_CHANGE_TOLERANCE_PX: f64 = 0.5;
 const DONE_EPS_PX: f64 = 0.01;
@@ -23,6 +21,39 @@ const MIN_DURATION_SECS: f64 = 0.016;
 const REST_SLOPE: f64 = 0.45;
 /// Upper bound on velocity-blended initial tangent (`s0 <= MAX_SLOPE * D < 3.0 * D`).
 const MAX_SLOPE: f64 = 2.4;
+/// Middle-click autoscroll release drag threshold and hold duration.
+const AUTO_RELEASE_MOVE_PX: f32 = 12.0;
+const AUTO_RELEASE_HOLD_MS: u128 = 350;
+const AUTO_DEADZONE_PX: f32 = 10.0;
+const AUTO_MOVED_PX: f32 = 2.0;
+const AUTO_LINEAR_SPEED: f32 = 6.0;
+const AUTO_QUAD_SPEED: f32 = 0.06;
+
+thread_local! {
+    /// Weak cancellation token for whichever container currently owns middle-click autoscroll.
+    /// Dropping the owning scroll container automatically invalidates the token with zero leaks.
+    static ACTIVE_AUTO: RefCell<Option<Weak<Cell<bool>>>> = const { RefCell::new(None) };
+}
+
+/// Stops any active middle-click autoscroll across both `Div` and `List` containers.
+/// Returns `true` if an active autoscroll was stopped.
+pub(crate) fn stop_any_auto() -> bool {
+    ACTIVE_AUTO.with(|slot| {
+        let Some(token) = slot.borrow_mut().take().and_then(|w| w.upgrade()) else {
+            return false;
+        };
+        token.replace(false)
+    })
+}
+
+fn claim_auto_token() -> Rc<Cell<bool>> {
+    let _ = stop_any_auto();
+    let token = Rc::new(Cell::new(true));
+    ACTIVE_AUTO.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::downgrade(&token));
+    });
+    token
+}
 
 /// Whether smooth wheel notch gliding is enabled in `cx` (opt-in via `WheelGlide` global
 /// and disabled automatically when `reduce_motion` is active).
@@ -53,6 +84,23 @@ fn glide_durations(cx: Option<&App>) -> (f64, f64) {
         .unwrap_or(rest)
         .max(MIN_DURATION_SECS);
     (rest, again)
+}
+
+fn next_step_dt(last: &mut Instant, started: &mut bool, refresh: Option<Duration>) -> f64 {
+    let now = clock_now();
+    let elapsed = now.saturating_duration_since(*last).as_secs_f64();
+    let dt = if !*started {
+        *started = true;
+        if elapsed >= MIN_DT_SECS {
+            elapsed
+        } else {
+            refresh.map_or(DEFAULT_FRAME_DT_SECS, |d| d.as_secs_f64())
+        }
+    } else {
+        elapsed
+    };
+    *last = now;
+    dt.clamp(MIN_DT_SECS, MAX_DT_SECS)
 }
 
 /// One-dimensional C1 cubic Hermite wheel glide honoring `WheelGlide.rest` and `WheelGlide.again`.
@@ -108,7 +156,10 @@ impl GlideAxis {
         let initial_slope = if was_active && velocity * new_remaining > 0.0 {
             let min_mag = REST_SLOPE * new_remaining.abs();
             let max_mag = MAX_SLOPE * new_remaining.abs();
-            (velocity * duration).abs().clamp(min_mag, max_mag).copysign(new_remaining)
+            (velocity * duration)
+                .abs()
+                .clamp(min_mag, max_mag)
+                .copysign(new_remaining)
         } else {
             REST_SLOPE * new_remaining
         };
@@ -170,7 +221,72 @@ impl GlideAxis {
     }
 }
 
-struct Glide {
+#[derive(Debug)]
+struct AutoScroll {
+    token: Rc<Cell<bool>>,
+    origin: Point<Pixels>,
+    started: Instant,
+    last: Instant,
+    moved: bool,
+}
+
+impl AutoScroll {
+    fn start(at: Point<Pixels>) -> Self {
+        let now = clock_now();
+        Self {
+            token: claim_auto_token(),
+            origin: at,
+            started: now,
+            last: now,
+            moved: false,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.token.get()
+    }
+
+    fn stop(&self) {
+        self.token.set(false);
+    }
+
+    fn should_release(&self, at: Point<Pixels>) -> bool {
+        self.moved
+            || (at.y - self.origin.y).abs() > px(AUTO_RELEASE_MOVE_PX)
+            || clock_now()
+                .saturating_duration_since(self.started)
+                .as_millis()
+                > AUTO_RELEASE_HOLD_MS
+    }
+
+    fn step_down_px(&mut self, window: &Window) -> Option<f32> {
+        if !self.is_live() {
+            return None;
+        }
+        let now = clock_now();
+        let dt = now
+            .saturating_duration_since(self.last)
+            .as_secs_f32()
+            .min(MAX_DT_SECS as f32);
+        self.last = now;
+        let dy = f32::from(window.mouse_position().y - self.origin.y);
+        let past = (dy.abs() - AUTO_DEADZONE_PX).max(0.0);
+        if past > AUTO_MOVED_PX {
+            self.moved = true;
+        }
+        let speed = past * AUTO_LINEAR_SPEED + past * past * AUTO_QUAD_SPEED;
+        Some(speed * dt * dy.signum())
+    }
+}
+
+impl Drop for AutoScroll {
+    fn drop(&mut self) {
+        self.token.set(false);
+    }
+}
+
+#[derive(Debug)]
+struct ScrollGlide {
     x: GlideAxis,
     y: GlideAxis,
     last: Instant,
@@ -178,155 +294,98 @@ struct Glide {
     expected: Point<PrecisePixels>,
 }
 
-struct ListGlide {
-    axis: GlideAxis,
-    last: Instant,
-    started: bool,
-    expected_y: Pixels,
+/// Owned scroll physics state for `ScrollHandle` and anonymous scrollable `Div` elements.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollMotion {
+    glide: Option<ScrollGlide>,
+    auto: Option<AutoScroll>,
+    user_scroll_gen: u64,
 }
 
-struct Auto {
-    key: usize,
-    origin: Point<Pixels>,
-    started: Instant,
-    last: Instant,
-    moved: bool,
-}
+impl ScrollMotion {
+    pub(crate) fn user_scroll_gen(&self) -> u64 {
+        self.user_scroll_gen
+    }
 
-thread_local! {
-    static GLIDES: RefCell<HashMap<usize, Glide>> = RefCell::new(HashMap::new());
-    static AUTO: RefCell<Option<Auto>> = const { RefCell::new(None) };
-    static LIST_GLIDES: RefCell<HashMap<usize, ListGlide>> = RefCell::new(HashMap::new());
-    static LIST_GENS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
-    static LIST_AUTO: RefCell<Option<Auto>> = const { RefCell::new(None) };
-}
+    pub(crate) fn bump_user_scroll(&mut self) {
+        self.user_scroll_gen = self.user_scroll_gen.wrapping_add(1);
+    }
 
-fn offset_key(offset: &Rc<RefCell<Point<PrecisePixels>>>) -> usize {
-    Rc::as_ptr(offset) as usize
-}
+    pub(crate) fn stop_auto(&mut self) {
+        if let Some(auto) = self.auto.take() {
+            auto.stop();
+        }
+    }
 
-fn list_key(state: &ListState) -> usize {
-    state.identity_key()
-}
+    pub(crate) fn cancel(&mut self) {
+        self.glide = None;
+        self.stop_auto();
+    }
 
-fn bump_list_gen(k: usize) -> u64 {
-    LIST_GENS.with(|gens| {
-        let mut gens = gens.borrow_mut();
-        let next = gens.get(&k).copied().unwrap_or(0).wrapping_add(1);
-        gens.insert(k, next);
-        next
-    })
-}
+    pub(crate) fn start_auto(&mut self, at: Point<Pixels>) {
+        self.glide = None;
+        self.auto = Some(AutoScroll::start(at));
+        self.bump_user_scroll();
+    }
 
-fn current_list_gen(k: usize) -> u64 {
-    LIST_GENS.with(|gens| gens.borrow().get(&k).copied().unwrap_or(0))
-}
-
-fn next_step_dt(last: &mut Instant, started: &mut bool, refresh: Option<Duration>) -> f64 {
-    let now = clock_now();
-    let dt = if !*started {
-        *started = true;
-        if crate::clock::clock_override().is_some() && now > *last {
-            (now - *last).as_secs_f64()
+    pub(crate) fn release_auto(&mut self, at: Point<Pixels>) -> bool {
+        let Some(auto) = self.auto.as_ref() else {
+            return false;
+        };
+        if !auto.is_live() {
+            self.auto = None;
+            return false;
+        }
+        if auto.should_release(at) {
+            auto.stop();
+            self.auto = None;
+            true
         } else {
-            refresh.map_or(DEFAULT_FRAME_DT_SECS, |d| d.as_secs_f64())
+            false
         }
-    } else {
-        now.saturating_duration_since(*last).as_secs_f64()
-    };
-    *last = now;
-    dt.clamp(MIN_DT_SECS, MAX_DT_SECS)
-}
+    }
 
-pub(crate) fn auto_active() -> bool {
-    AUTO.with(|a| a.borrow().is_some())
-}
-
-pub(crate) fn start_auto(offset: &Rc<RefCell<Point<PrecisePixels>>>, at: Point<Pixels>) {
-    cancel(offset);
-    let now = clock_now();
-    AUTO.with(|a| {
-        *a.borrow_mut() = Some(Auto {
-            key: offset_key(offset),
-            origin: at,
-            started: now,
-            last: now,
-            moved: false,
-        });
-    });
-}
-
-pub(crate) fn stop_auto() {
-    AUTO.with(|a| *a.borrow_mut() = None);
-}
-
-pub(crate) fn release_auto(offset: &Rc<RefCell<Point<PrecisePixels>>>, at: Point<Pixels>) -> bool {
-    AUTO.with(|a| {
-        let mut a = a.borrow_mut();
-        let Some(auto) = a.as_ref().filter(|x| x.key == offset_key(offset)) else {
-            return false;
-        };
-        let held = auto.moved
-            || (at.y - auto.origin.y).abs() > px(12.)
-            || clock_now().saturating_duration_since(auto.started).as_millis() > 350;
-        if held {
-            *a = None;
+    pub(crate) fn push(
+        &mut self,
+        now_offset: Point<PrecisePixels>,
+        scroll_max: Point<PrecisePixels>,
+        delta: Point<Pixels>,
+        cx: Option<&App>,
+    ) -> bool {
+        self.stop_auto();
+        let delta = delta.map(PrecisePixels::from);
+        let (rest_secs, again_secs) = glide_durations(cx);
+        if let Some(glide) = self.glide.as_ref()
+            && ((now_offset.x.0 - glide.expected.x.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
+                || (now_offset.y.0 - glide.expected.y.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX)
+        {
+            self.glide = None;
         }
-        held
-    })
-}
-
-fn auto_step(offset: &Rc<RefCell<Point<PrecisePixels>>>, window: &Window) -> bool {
-    AUTO.with(|a| {
-        let mut a = a.borrow_mut();
-        let Some(auto) = a.as_mut().filter(|x| x.key == offset_key(offset)) else {
-            return false;
-        };
-        let now = clock_now();
-        let dt = now.saturating_duration_since(auto.last).as_secs_f32().min(0.05);
-        auto.last = now;
-        let dy = f32::from(window.mouse_position().y - auto.origin.y);
-        let past = (dy.abs() - 10.).max(0.);
-        if past > 2. {
-            auto.moved = true;
-        }
-        let speed = past * 6. + past * past * 0.06;
-        if let Ok(mut o) = offset.try_borrow_mut() {
-            o.y = o.y - PrecisePixels::from(px(speed * dt * dy.signum()));
-        }
-        true
-    })
-}
-
-pub(crate) fn push(
-    offset: &Rc<RefCell<Point<PrecisePixels>>>,
-    scroll_max: Point<PrecisePixels>,
-    delta: Point<Pixels>,
-    cx: Option<&App>,
-) -> bool {
-    let now_offset = *offset.borrow();
-    let delta = delta.map(PrecisePixels::from);
-    let (rest_secs, again_secs) = glide_durations(cx);
-    GLIDES.with(|g| {
-        let mut g = g.borrow_mut();
-        let k = offset_key(offset);
-        let (old_rem_x, old_rem_y) = g
-            .get(&k)
+        let (old_rem_x, old_rem_y) = self
+            .glide
+            .as_ref()
             .map_or((0.0, 0.0), |gl| (gl.x.remaining(), gl.y.remaining()));
-        let target_x =
-            (now_offset.x.0 + old_rem_x + delta.x.0).clamp(-scroll_max.x.0, 0.0);
-        let target_y =
-            (now_offset.y.0 + old_rem_y + delta.y.0).clamp(-scroll_max.y.0, 0.0);
-        let new_rem_x = target_x - now_offset.x.0;
-        let new_rem_y = target_y - now_offset.y.0;
+        let new_rem_x = if delta.x.0 != 0.0 || old_rem_x.abs() >= DONE_EPS_PX {
+            (now_offset.x.0 + old_rem_x + delta.x.0).clamp(-scroll_max.x.0, 0.0) - now_offset.x.0
+        } else {
+            0.0
+        };
+        let new_rem_y = if delta.y.0 != 0.0 || old_rem_y.abs() >= DONE_EPS_PX {
+            (now_offset.y.0 + old_rem_y + delta.y.0).clamp(-scroll_max.y.0, 0.0) - now_offset.y.0
+        } else {
+            0.0
+        };
         let changed = (new_rem_x - old_rem_x).abs() >= DONE_EPS_PX
             || (new_rem_y - old_rem_y).abs() >= DONE_EPS_PX;
         if new_rem_x.abs() < DONE_EPS_PX && new_rem_y.abs() < DONE_EPS_PX {
-            g.remove(&k);
+            self.glide = None;
+            if changed {
+                self.bump_user_scroll();
+            }
             return changed;
         }
         let was_idle = old_rem_x.abs() < DONE_EPS_PX && old_rem_y.abs() < DONE_EPS_PX;
-        let glide = g.entry(k).or_insert(Glide {
+        let glide = self.glide.get_or_insert_with(|| ScrollGlide {
             x: GlideAxis::default(),
             y: GlideAxis::default(),
             last: clock_now(),
@@ -344,77 +403,78 @@ pub(crate) fn push(
             glide.y.retarget(new_rem_y, rest_secs, again_secs);
         }
         glide.expected = now_offset;
+        if changed {
+            self.bump_user_scroll();
+        }
         changed
-    })
-}
+    }
 
-/// Reconciles an active glide when `prepaint` clamps `scroll_offset` due to a layout or `scroll_max`
-/// change, preserving queued notches and reverse-direction glides without overshooting the target.
-pub(crate) fn reconcile_clamp(
-    offset: &Rc<RefCell<Point<PrecisePixels>>>,
-    before: Point<PrecisePixels>,
-    after: Point<PrecisePixels>,
-) {
-    GLIDES.with(|g| {
-        let mut g = g.borrow_mut();
-        let k = offset_key(offset);
-        let Some(glide) = g.get_mut(&k) else {
+    pub(crate) fn reconcile_clamp(
+        &mut self,
+        before: Point<PrecisePixels>,
+        after: Point<PrecisePixels>,
+    ) {
+        let Some(glide) = self.glide.as_mut() else {
             return;
         };
         if (before.x.0 - glide.expected.x.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
             || (before.y.0 - glide.expected.y.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
         {
-            g.remove(&k);
+            self.glide = None;
             return;
         }
         glide.x.reconcile_shift(after.x.0 - before.x.0);
         glide.y.reconcile_shift(after.y.0 - before.y.0);
         glide.expected = after;
         if !glide.x.is_active() && !glide.y.is_active() {
-            g.remove(&k);
+            self.glide = None;
         }
-    });
-}
-
-pub(crate) fn cancel(offset: &Rc<RefCell<Point<PrecisePixels>>>) {
-    GLIDES.with(|g| g.borrow_mut().remove(&offset_key(offset)));
-}
-
-pub(crate) fn step(
-    offset: &Rc<RefCell<Point<PrecisePixels>>>,
-    scroll_max: Point<PrecisePixels>,
-    window: &mut Window,
-    cx: &App,
-) {
-    if auto_step(offset, window) {
-        window.request_animation_frame();
-        return;
     }
-    let refresh = window.refresh_interval(cx);
-    let more = GLIDES.with(|g| {
-        let mut g = g.borrow_mut();
-        let k = offset_key(offset);
-        let Some(glide) = g.get_mut(&k) else {
-            return false;
+
+    pub(crate) fn step(
+        &mut self,
+        offset: &Rc<RefCell<Point<PrecisePixels>>>,
+        scroll_max: Point<PrecisePixels>,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        if let Some(auto) = self.auto.as_mut() {
+            if let Some(down) = auto.step_down_px(window) {
+                if let Ok(mut now) = offset.try_borrow_mut() {
+                    now.y = (now.y - PrecisePixels::from(px(down)))
+                        .clamp(-scroll_max.y, PrecisePixels::ZERO);
+                }
+                window.request_animation_frame();
+                return;
+            }
+            self.auto = None;
+        }
+        let Some(glide) = self.glide.as_mut() else {
+            return;
         };
         let Ok(mut now) = offset.try_borrow_mut() else {
-            return true;
+            window.request_animation_frame();
+            return;
         };
         if (now.x.0 - glide.expected.x.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
             || (now.y.0 - glide.expected.y.0).abs() > EXTERNAL_CHANGE_TOLERANCE_PX
         {
-            g.remove(&k);
-            return false;
+            self.glide = None;
+            return;
         }
-        if cx.reduce_motion() {
+        if !glide_enabled(cx) {
             now.x = (now.x + PrecisePixels(glide.x.remaining()))
                 .clamp(-scroll_max.x, PrecisePixels::ZERO);
             now.y = (now.y + PrecisePixels(glide.y.remaining()))
                 .clamp(-scroll_max.y, PrecisePixels::ZERO);
-            g.remove(&k);
-            return false;
+            self.glide = None;
+            return;
         }
-        let dt = next_step_dt(&mut glide.last, &mut glide.started, refresh);
+        let dt = next_step_dt(
+            &mut glide.last,
+            &mut glide.started,
+            window.refresh_interval(cx),
+        );
         let step_x = PrecisePixels(glide.x.advance(dt));
         let step_y = PrecisePixels(glide.y.advance(dt));
         let next_x = (now.x + step_x).clamp(-scroll_max.x, PrecisePixels::ZERO);
@@ -430,155 +490,208 @@ pub(crate) fn step(
         glide.expected = *now;
         let done = !glide.x.is_active() && !glide.y.is_active();
         if done {
-            g.remove(&k);
+            self.glide = None;
+        } else {
+            window.request_animation_frame();
         }
-        !done
-    });
-    if more {
-        window.request_animation_frame();
     }
 }
 
-pub(crate) fn list_push(state: &ListState, distance: Pixels, cx: &App) -> bool {
-    let Some((scroll_max, exact_max)) = state.scroll_max_px() else {
-        return false;
-    };
-    let k = list_key(state);
-    let now_y = state.scroll_top_px();
-    let now_y_f = f64::from(f32::from(now_y));
-    let max_y_f = f64::from(f32::from(scroll_max));
-    let (rest_secs, again_secs) = glide_durations(Some(cx));
-    let changed = LIST_GLIDES.with(|g| {
-        let mut g = g.borrow_mut();
-        let old_rem = g.get(&k).map_or(0.0, |gl| gl.axis.remaining());
-        let raw_target = now_y_f + old_rem + f64::from(f32::from(distance));
-        let target_y = if exact_max {
-            raw_target.clamp(0.0, max_y_f)
-        } else {
-            raw_target.max(0.0)
+#[derive(Debug)]
+struct ListGlide {
+    axis: GlideAxis,
+    last: Instant,
+    started: bool,
+    programmatic_gen: u64,
+}
+
+pub(crate) struct ListStep {
+    pub(crate) distance: Pixels,
+    pub(crate) programmatic_gen: u64,
+    pub(crate) request_next_frame: bool,
+    pub(crate) is_auto: bool,
+}
+
+/// Owned, measurement-invariant scroll physics state inside `ListState`.
+#[derive(Debug, Default)]
+pub(crate) struct ListMotion {
+    glide: Option<ListGlide>,
+    auto: Option<AutoScroll>,
+    pending_delta: Pixels,
+    programmatic_gen: u64,
+    user_scroll_gen: u64,
+}
+
+impl ListMotion {
+    pub(crate) fn user_scroll_gen(&self) -> u64 {
+        self.user_scroll_gen
+    }
+
+    pub(crate) fn programmatic_gen(&self) -> u64 {
+        self.programmatic_gen
+    }
+
+    pub(crate) fn bump_user_scroll(&mut self) {
+        self.user_scroll_gen = self.user_scroll_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn stop_auto(&mut self) {
+        if let Some(auto) = self.auto.take() {
+            auto.stop();
+        }
+    }
+
+    pub(crate) fn mark_programmatic(&mut self) {
+        self.programmatic_gen = self.programmatic_gen.wrapping_add(1);
+        self.glide = None;
+        self.pending_delta = px(0.);
+        self.stop_auto();
+    }
+
+    pub(crate) fn clear_glide(&mut self) {
+        self.glide = None;
+    }
+
+    pub(crate) fn queue_immediate(&mut self, distance: Pixels) {
+        self.glide = None;
+        self.stop_auto();
+        self.pending_delta += distance;
+    }
+
+    pub(crate) fn take_pending_delta(&mut self) -> Pixels {
+        std::mem::replace(&mut self.pending_delta, px(0.))
+    }
+
+    pub(crate) fn start_auto(&mut self, at: Point<Pixels>) {
+        self.glide = None;
+        self.pending_delta = px(0.);
+        self.auto = Some(AutoScroll::start(at));
+        self.bump_user_scroll();
+    }
+
+    pub(crate) fn release_auto(&mut self, at: Point<Pixels>) -> bool {
+        let Some(auto) = self.auto.as_ref() else {
+            return false;
         };
-        let new_rem = target_y - now_y_f;
+        if !auto.is_live() {
+            self.auto = None;
+            return false;
+        }
+        if auto.should_release(at) {
+            auto.stop();
+            self.auto = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pushes a relative `distance` (+down / -up) into the list's Hermite glide.
+    /// `min_rem` (negative) and `max_rem` (positive) are only provided when the boundary
+    /// in that direction is 100% measured so unmeasured items never prematurely clamp travel.
+    pub(crate) fn push(
+        &mut self,
+        distance: Pixels,
+        min_rem: Option<f64>,
+        max_rem: Option<f64>,
+        cx: &App,
+    ) -> bool {
+        self.stop_auto();
+        let (rest_secs, again_secs) = glide_durations(Some(cx));
+        let old_rem = self
+            .glide
+            .as_ref()
+            .filter(|g| g.programmatic_gen == self.programmatic_gen)
+            .map_or(0.0, |g| g.axis.remaining());
+        let mut new_rem = old_rem + f64::from(f32::from(distance));
+        if let Some(min) = min_rem {
+            new_rem = new_rem.max(min);
+        }
+        if let Some(max) = max_rem {
+            new_rem = new_rem.min(max);
+        }
         let changed = (new_rem - old_rem).abs() >= DONE_EPS_PX;
         if new_rem.abs() < DONE_EPS_PX {
-            g.remove(&k);
+            self.glide = None;
+            if changed {
+                self.bump_user_scroll();
+            }
             return changed;
         }
         if !changed {
             return false;
         }
         let was_idle = old_rem.abs() < DONE_EPS_PX;
-        let glide = g.entry(k).or_insert(ListGlide {
+        let programmatic_gen = self.programmatic_gen;
+        let glide = self.glide.get_or_insert_with(|| ListGlide {
             axis: GlideAxis::default(),
             last: clock_now(),
             started: false,
-            expected_y: now_y,
+            programmatic_gen,
         });
-        if was_idle {
+        if was_idle || glide.programmatic_gen != programmatic_gen {
             glide.last = clock_now();
             glide.started = false;
+            glide.programmatic_gen = programmatic_gen;
         }
         glide.axis.retarget(new_rem, rest_secs, again_secs);
-        glide.expected_y = now_y;
+        self.bump_user_scroll();
         true
-    });
-    if changed {
-        bump_list_gen(k);
     }
-    changed
-}
 
-pub(crate) fn list_cancel(state: &ListState) {
-    let k = list_key(state);
-    bump_list_gen(k);
-    LIST_GLIDES.with(|g| g.borrow_mut().remove(&k));
-}
-
-pub(crate) fn list_auto_active() -> bool {
-    LIST_AUTO.with(|a| a.borrow().is_some())
-}
-
-pub(crate) fn list_start_auto(state: &ListState, at: Point<Pixels>) {
-    list_cancel(state);
-    let now = clock_now();
-    LIST_AUTO.with(|a| {
-        *a.borrow_mut() = Some(Auto {
-            key: list_key(state),
-            origin: at,
-            started: now,
-            last: now,
-            moved: false,
-        });
-    });
-}
-
-pub(crate) fn list_stop_auto() {
-    LIST_AUTO.with(|a| *a.borrow_mut() = None);
-}
-
-pub(crate) fn list_release_auto(state: &ListState, at: Point<Pixels>) -> bool {
-    LIST_AUTO.with(|a| {
-        let mut a = a.borrow_mut();
-        let Some(auto) = a.as_ref().filter(|x| x.key == list_key(state)) else {
-            return false;
-        };
-        let held = auto.moved
-            || (at.y - auto.origin.y).abs() > px(12.)
-            || clock_now().saturating_duration_since(auto.started).as_millis() > 350;
-        if held {
-            *a = None;
+    pub(crate) fn take_step(&mut self, window: &Window, cx: &App) -> Option<ListStep> {
+        if let Some(auto) = self.auto.as_mut() {
+            if let Some(down) = auto.step_down_px(window) {
+                return Some(ListStep {
+                    distance: px(down),
+                    programmatic_gen: self.programmatic_gen,
+                    request_next_frame: true,
+                    is_auto: true,
+                });
+            }
+            self.auto = None;
         }
-        held
-    })
-}
-
-pub(crate) fn list_step(state: &ListState, window: &mut Window, cx: &mut App) {
-    let k = list_key(state);
-    let auto = LIST_AUTO.with(|a| {
-        let mut a = a.borrow_mut();
-        let auto = a.as_mut().filter(|x| x.key == k)?;
-        let now = clock_now();
-        let dt = now.saturating_duration_since(auto.last).as_secs_f32().min(0.05);
-        auto.last = now;
-        let dy = f32::from(window.mouse_position().y - auto.origin.y);
-        let past = (dy.abs() - 10.).max(0.);
-        if past > 2. {
-            auto.moved = true;
+        if self.pending_delta != px(0.) {
+            let distance = self.pending_delta;
+            self.pending_delta = px(0.);
+            return Some(ListStep {
+                distance,
+                programmatic_gen: self.programmatic_gen,
+                request_next_frame: false,
+                is_auto: false,
+            });
         }
-        Some((past * 6. + past * past * 0.06) * dt * dy.signum())
-    });
-    if let Some(down) = auto {
-        state.step_scroll_by(px(down), window, cx);
-        window.request_animation_frame();
-        return;
-    }
-    let gen_before = current_list_gen(k);
-    let Some(mut glide) = LIST_GLIDES.with(|g| g.borrow_mut().remove(&k)) else {
-        return;
-    };
-    let now_y = state.scroll_top_px();
-    if (now_y - glide.expected_y).abs() > px(EXTERNAL_CHANGE_TOLERANCE_PX as f32) {
-        return;
-    }
-    if !glide_enabled(cx) {
-        state.step_scroll_by(px(glide.axis.remaining() as f32), window, cx);
-        return;
-    }
-    let dt = next_step_dt(
-        &mut glide.last,
-        &mut glide.started,
-        window.refresh_interval(cx),
-    );
-    let step = px(glide.axis.advance(dt) as f32);
-    let moved = state.step_scroll_by(step, window, cx);
-    if current_list_gen(k) != gen_before {
-        return;
-    }
-    let after_y = state.scroll_top_px();
-    let clamped = (after_y - now_y - step).abs() > px(EXTERNAL_CHANGE_TOLERANCE_PX as f32);
-    glide.expected_y = after_y;
-    if moved && !clamped && glide.axis.is_active() {
-        LIST_GLIDES.with(|g| g.borrow_mut().insert(k, glide));
-        window.request_animation_frame();
+        let glide = self.glide.as_mut()?;
+        if glide.programmatic_gen != self.programmatic_gen {
+            self.glide = None;
+            return None;
+        }
+        if !glide_enabled(cx) {
+            let rem = glide.axis.remaining();
+            self.glide = None;
+            return Some(ListStep {
+                distance: px(rem as f32),
+                programmatic_gen: self.programmatic_gen,
+                request_next_frame: false,
+                is_auto: false,
+            });
+        }
+        let dt = next_step_dt(
+            &mut glide.last,
+            &mut glide.started,
+            window.refresh_interval(cx),
+        );
+        let step = glide.axis.advance(dt);
+        let more = glide.axis.is_active();
+        if !more {
+            self.glide = None;
+        }
+        Some(ListStep {
+            distance: px(step as f32),
+            programmatic_gen: self.programmatic_gen,
+            request_next_frame: more,
+            is_auto: false,
+        })
     }
 }
 
@@ -630,7 +743,6 @@ mod tests {
             last_step = axis.advance(dt);
             total += last_step;
         }
-        // Second notch arrives mid-glide: duration switches to again (120ms) and velocity carries over.
         axis.retarget(axis.remaining() + 100.0, 0.180, 0.120);
         let blended_step = axis.advance(dt);
         total += blended_step;
@@ -665,5 +777,65 @@ mod tests {
             total += step;
         }
         assert!((total - (rem - 200.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame1_dt_uses_real_elapsed_time_and_refresh_fallback_only_when_instant() {
+        let t0 = Instant::now();
+        crate::clock::set_clock(Some(t0));
+        let mut last = t0;
+        let mut started = false;
+        let refresh = Some(Duration::from_micros(6_061));
+
+        // Same-tick frame (0ms elapsed): falls back to display refresh interval.
+        let instant_dt = next_step_dt(&mut last, &mut started, refresh);
+        assert!((instant_dt - 0.006_061).abs() < 1e-5, "got {instant_dt}");
+
+        // Real elapsed frame 1 (11ms elapsed after push): honors actual 11ms instead of 6.06ms.
+        let mut last2 = t0;
+        let mut started2 = false;
+        crate::clock::set_clock(Some(t0 + Duration::from_millis(11)));
+        let real_dt = next_step_dt(&mut last2, &mut started2, refresh);
+        assert!((real_dt - 0.011).abs() < 1e-5, "got {real_dt}");
+
+        crate::clock::set_clock(None);
+    }
+
+    #[test]
+    fn active_auto_cancels_across_containers_and_drops_cleanly() {
+        let mut a = ScrollMotion::default();
+        let mut b = ListMotion::default();
+        a.start_auto(Point::default());
+        assert!(a.auto.as_ref().is_some_and(AutoScroll::is_live));
+
+        // Starting autoscroll on a List automatically cancels the Div's autoscroll.
+        b.start_auto(Point::default());
+        assert!(!a.auto.as_ref().is_some_and(AutoScroll::is_live));
+        assert!(b.auto.as_ref().is_some_and(AutoScroll::is_live));
+
+        // Dropping the ListMotion clears the weak token with zero leak.
+        drop(b);
+        assert!(!stop_any_auto());
+    }
+
+    #[test]
+    fn push_does_not_clamp_stationary_axis_and_cancels_active_auto() {
+        let mut motion = ScrollMotion::default();
+        motion.start_auto(Point::default());
+        assert!(motion.auto.as_ref().is_some_and(AutoScroll::is_live));
+
+        // Programmatic offset on Y (-250) exceeds stale scroll_max.y (100); a horizontal push
+        // must glide only X and leave stationary Y untouched, while stopping autoscroll.
+        let pushed = motion.push(
+            Point::new(PrecisePixels(0.0), PrecisePixels(-250.0)),
+            Point::new(PrecisePixels(200.0), PrecisePixels(100.0)),
+            Point::new(px(-40.), px(0.)),
+            None,
+        );
+        assert!(pushed);
+        assert!(motion.auto.is_none(), "wheel push must stop active autoscroll");
+        let glide = motion.glide.as_ref().expect("active glide");
+        assert!((glide.x.remaining() - (-40.0)).abs() < 1e-6);
+        assert_eq!(glide.y.remaining(), 0.0, "stationary Y axis must not be clamped");
     }
 }

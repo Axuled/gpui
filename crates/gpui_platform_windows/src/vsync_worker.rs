@@ -12,6 +12,7 @@ const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(crate) struct VsyncWorker {
     stopped: AtomicBool,
+    display_changed: AtomicBool,
     generation: Mutex<u64>,
     changed: Condvar,
 }
@@ -21,6 +22,15 @@ impl VsyncWorker {
         let mut generation = self.generation.lock();
         *generation = generation.wrapping_add(1);
         self.changed.notify_one();
+    }
+
+    pub(crate) fn mark_display_changed(&self) {
+        self.display_changed.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub(crate) fn take_display_changed(&self) -> bool {
+        self.display_changed.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn stop(&self) {
@@ -178,5 +188,14 @@ mod tests {
             |_, _| unreachable!(),
         );
         assert!(replacement.is_stopped());
+    }
+
+    #[test]
+    fn display_change_wakes_worker_and_latches_refresh_flag() {
+        let worker = VsyncWorker::default();
+        assert!(!worker.take_display_changed());
+        assert!(worker.woken_by(|| worker.mark_display_changed()));
+        assert!(worker.take_display_changed());
+        assert!(!worker.take_display_changed());
     }
 }

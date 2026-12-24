@@ -362,6 +362,7 @@ impl Element for UniformList {
         };
 
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        let shared_scroll_motion = self.interactivity.scroll_motion.clone();
         let y_flipped = self
             .scroll_handle
             .as_ref()
@@ -452,6 +453,9 @@ impl Element for UniformList {
                                 ScrollStrategy::Nearest => scroll_top,
                             };
                             scroll_offset.y = -target.clamp(PrecisePixels::ZERO, max_scroll_offset);
+                            if let Some(scroll_motion) = shared_scroll_motion.as_ref() {
+                                scroll_motion.borrow_mut().cancel();
+                            }
                         }
                     }
 

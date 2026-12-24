@@ -18,7 +18,7 @@ pub fn clock_now() -> Instant {
 }
 
 /// Holds the animation clock at `at` on this thread (`None` resumes wall time).
-#[cfg(feature = "lab")]
+#[cfg(any(test, feature = "lab"))]
 pub fn set_clock(at: Option<Instant>) {
     SET.with(|s| s.set(at));
 }

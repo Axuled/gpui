@@ -97,6 +97,16 @@ impl VSyncProvider {
         }
     }
 
+    pub(crate) fn refresh_interval(&mut self) {
+        self.refresh_interval_with(get_dwm_interval);
+    }
+
+    fn refresh_interval_with(&mut self, query: impl FnOnce() -> Result<Duration>) {
+        if let Some(interval) = query().context("Failed to refresh DWM interval").log_err() {
+            self.interval = interval;
+        }
+    }
+
     pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
         // When waking from idle right before a vblank (< 1 ms away), the first DwmFlush()
         // returns early even though DWM is healthy. Retry once so active wakes stay locked
@@ -295,5 +305,19 @@ mod tests {
             best < Duration::from_millis(12),
             "expected sub-12ms 165Hz fallback sleep, got {best:?}"
         );
+    }
+
+    #[test]
+    fn refresh_interval_updates_on_display_change_and_keeps_valid_fallback_on_error() {
+        let mut provider = VSyncProvider {
+            interval: Duration::from_micros(16_666),
+            timer: HighResTimer::new(),
+            f: Box::new(|| true),
+        };
+        provider.refresh_interval_with(|| Ok(Duration::from_micros(6_061)));
+        assert_eq!(provider.interval, Duration::from_micros(6_061));
+
+        provider.refresh_interval_with(|| Err(anyhow::anyhow!("transient DWM error")));
+        assert_eq!(provider.interval, Duration::from_micros(6_061));
     }
 }

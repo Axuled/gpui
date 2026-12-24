@@ -434,9 +434,14 @@ impl WindowsPlatform {
             .dedicated()
             .name("VSyncProvider")
             .spawn(move |_| async move {
-                let vsync_provider = VSyncProvider::new();
+                let mut vsync_provider = VSyncProvider::new();
                 worker.run(
-                    || vsync_provider.wait_for_vsync(),
+                    || {
+                        if worker.take_display_changed() {
+                            vsync_provider.refresh_interval();
+                        }
+                        vsync_provider.wait_for_vsync()
+                    },
                     device_monitor,
                     |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
                 );
@@ -1153,6 +1158,12 @@ impl WindowsPlatformInner {
         }
     }
 
+    fn mark_display_changed(&self) {
+        if let Some(worker) = self.state.vsync.borrow().as_ref() {
+            worker.mark_display_changed();
+        }
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
         read_from_clipboard(preferences.as_ref())
@@ -1286,7 +1297,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
-        self.wake_vsync();
+        self.mark_display_changed();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
         let this = self.clone();
